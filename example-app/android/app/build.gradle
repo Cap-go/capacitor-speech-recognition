@@ -8,7 +8,7 @@ def androidxJunitVersion = rootProject.ext.androidxJunitVersion
 def androidxEspressoCoreVersion = rootProject.ext.androidxEspressoCoreVersion
 
 android {
-    namespace = "app.capgo.speechrecognition"
+    namespace = "app.capgo.speechrecognition.example"
     compileSdk = rootProject.ext.compileSdkVersion
     defaultConfig {
         applicationId = "app.capgo.speechrecognition"

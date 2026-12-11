@@ -242,8 +242,6 @@ Add the following keys to your app `Info.plist`:
 - `NSSpeechRecognitionUsageDescription`
 - `NSMicrophoneUsageDescription`
 
-## API
-
 <!-- capgo-related-plugins:start -->
 ## Related Capgo Plugins
 
@@ -252,6 +250,8 @@ Add the following keys to your app `Info.plist`:
 - [`@capgo/capacitor-speech-synthesis`](https://github.com/Cap-go/capacitor-speech-synthesis) ([docs](https://capgo.app/docs/plugins/speech-synthesis/)) — Native text-to-speech playback and `synthesizeToFile` with voice/pitch/rate controls. Output counterpart to `capacitor-speech-recognition`.
 
 <!-- capgo-related-plugins:end -->
+
+## API
 
 <docgen-index>
 

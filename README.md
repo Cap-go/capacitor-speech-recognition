@@ -244,6 +244,15 @@ Add the following keys to your app `Info.plist`:
 
 ## API
 
+<!-- capgo-related-plugins:start -->
+## Related Capgo Plugins
+
+### Related & complementary Capgo plugins
+
+- [`@capgo/capacitor-speech-synthesis`](https://github.com/Cap-go/capacitor-speech-synthesis) ([docs](https://capgo.app/docs/plugins/speech-synthesis/)) — Native text-to-speech playback and `synthesizeToFile` with voice/pitch/rate controls. Output counterpart to `capacitor-speech-recognition`.
+
+<!-- capgo-related-plugins:end -->
+
 <docgen-index>
 
 * [`available()`](#available)

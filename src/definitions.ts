@@ -46,7 +46,7 @@ export interface SpeechRecognitionStartOptions {
    * when the plugin uses the legacy `SFSpeechRecognizer` path. That path is the
    * default on all iOS versions, the fallback below iOS 26, and still available on
    * iOS 26+ either by leaving `useOnDeviceRecognition` disabled or by setting
-   * `preferLegacyRecognizer` — so contextual strings and on-device recognition can
+   * `preferLegacyRecognizer`, so contextual strings and on-device recognition can
    * be used together.
    *
    * On iOS 26+, when the plugin uses the `SpeechAnalyzer` path, the same strings
@@ -440,7 +440,7 @@ export interface SpeechRecognitionPlugin {
   /**
    * Listen for live microphone input level while recognition is active.
    *
-   * Emits roughly 10–20 times per second with a normalized `0..1` level.
+   * Emits roughly 10 to 20 times per second with a normalized `0..1` level.
    * No events are emitted when recognition is idle.
    *
    * iOS and Android only. Web accepts listener registration but does not emit events.

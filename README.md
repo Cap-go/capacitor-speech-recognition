@@ -1,13 +1,17 @@
-# @capgo/capacitor-speech-recognition
+# Capacitor Speech Recognition Plugin: Speech to Text for iOS and Android
+
+<a id="capgocapacitor-speech-recognition"></a>
 
 Turn speech into text in your Capacitor app with low latency, live partial results and the native recognizers on iOS and Android.
+
+`@capgo/capacitor-speech-recognition` is a Capacitor plugin for iOS and Android, usable in Ionic and plain Capacitor apps. It is a maintained alternative to `@capacitor-community/speech-recognition` with a similar TypeScript API plus extra options.
 
 <a href="https://capgo.app/?ref=plugin_speech_recognition"><img src="https://capgo.app/readme-banner.svg?repo=Cap-go/capacitor-speech-recognition" alt="Capgo - Build Capacitor apps with AI, ship updates instantly" /></a>
 
 <div align="center">
   <p><b>Capgo</b>: push fixes to your Capacitor users in minutes, build signed iOS and Android apps without a Mac, and roll back in one click.</p>
   <h2><a href="https://capgo.app/register/?ref=plugin_speech_recognition">➡️ Get started for free</a></h2>
-  <p>14-day unlimited free trial. No credit card required</p>
+  <p>14-day free trial</p>
 </div>
 
 > 🤖 **Building with an AI coding agent?** Install [Capgo skills](https://capgo.app/skills/?ref=plugin_speech_recognition) so Claude Code, Codex, Cursor, Copilot, or Gemini CLI know how to install and use `@capgo/capacitor-speech-recognition` in your Capacitor app: `npx skills add Cap-go/capgo-skills`. Then ask your agent: *"Add @capgo/capacitor-speech-recognition to my Capacitor app and wire it up."* [Agent setup guides](https://capgo.app/agents/?ref=plugin_speech_recognition) · [Hosted MCP](https://capgo.app/docs/ai/mcp/?ref=plugin_speech_recognition)
@@ -37,20 +41,24 @@ We build, improve and fix our plugins with heavy use of AI, so issues usually ge
 - **Events and permissions**: `listeningState`, `audioLevel` and `error` events, plus microphone and speech permission helpers.
 - **Platforms**: iOS and Android. iOS uses the Speech framework, Android uses `SpeechRecognizer`. Segmented results are Android only. Not available on web.
 
-## Why this plugin?
+<a id="why-this-plugin"></a>
+
+## Why use this instead of @capacitor-community/speech-recognition?
 
 This package starts from the excellent [`capacitor-community/speech-recognition`](https://github.com/capacitor-community/speech-recognition) plugin, but folds in the most requested pull requests from that repo (punctuation support, segmented sessions, crash fixes) and keeps them maintained under the Capgo umbrella. You get the familiar API plus:
 
 - ✅ **Merged community PRs**, punctuation toggles on iOS (PR #74), segmented results & silence handling on Android (PR #104), and the `recognitionRequest` safety fix (PR #105) ship out-of-the-box.
 - 🚀 **New Capgo features**, configurable silence windows, streaming segment listeners, consistent permission helpers, and a refreshed example app.
 - 🛠️ **Active maintenance**, same conventions as all Capgo plugins (SPM, Podspec, workflows, example app) so it tracks Capacitor major versions without bit-rot.
-- 📦 **Drop-in migration**, TypeScript definitions remain compatible with the community plugin while exposing the extra options (`addPunctuation`, `allowForSilence`, `segmentResults`, etc.).
+- 📦 **Easy migration**, the TypeScript API stays close to the community plugin while exposing the extra options (`addPunctuation`, `allowForSilence`, `segmentResults`, etc.). One difference: `matches` is optional in the `partialResults` event here, so strictly typed listeners may need a small change.
 
 ## Documentation
 
-The most complete doc is available here: https://capgo.app/docs/plugins/speech-recognition/
+Read the full [Capacitor Speech Recognition plugin documentation](https://capgo.app/docs/plugins/speech-recognition/) on the Capgo docs, or start with the [Capacitor Speech Recognition getting started guide](https://capgo.app/docs/plugins/speech-recognition/getting-started/).
 
-## Compatibility
+<a id="compatibility"></a>
+
+## Capacitor version compatibility
 
 | Plugin version | Capacitor compatibility | Maintained |
 | -------------- | ----------------------- | ---------- |
@@ -62,20 +70,11 @@ The most complete doc is available here: https://capgo.app/docs/plugins/speech-r
 
 > **Note:** The major version of this plugin follows the major version of Capacitor. Use the version that matches your Capacitor installation (e.g., plugin v9 for Capacitor 9). Only the latest major version is actively maintained.
 
-## Migrating from v8 to v9
+Upgrading an existing app from v8? Read [Migrating from v8 to v9](#migrating-from-v8-to-v9) before you run the install command, because v9 needs Capacitor 9 installed in the same step.
 
-v9 of `@capgo/capacitor-speech-recognition` targets Capacitor 9. Update Capacitor and this plugin together, then sync the native projects:
+<a id="install"></a>
 
-```bash
-npm install @capacitor/core@^9.0.0 @capacitor/cli@^9.0.0 @capacitor/ios@^9.0.0 @capacitor/android@^9.0.0 @capgo/capacitor-speech-recognition@^9.0.0
-npx cap sync
-```
-
-Capacitor 9 needs Node.js 24+, iOS 16+ (Xcode 27) and Android minSdk 26 / compileSdk 37. Follow the official [Capacitor 9 update guide](https://capacitorjs.com/docs/updating/9-0) for the app side changes.
-
-No plugin API was removed: the JavaScript API of v9 is the same as v8.
-
-## Install
+## Install the Capacitor Speech Recognition plugin
 
 You can use our AI-Assisted Setup to install the plugin. Add the Capgo skills to your AI tool using the following command:
 
@@ -242,6 +241,19 @@ Add the following keys to your app `Info.plist`:
 - `NSSpeechRecognitionUsageDescription`
 - `NSMicrophoneUsageDescription`
 
+## Migrating from v8 to v9
+
+v9 of `@capgo/capacitor-speech-recognition` targets Capacitor 9. Update Capacitor and this plugin together, then sync the native projects:
+
+```bash
+npm install @capacitor/core@^9.0.0 @capacitor/cli@^9.0.0 @capacitor/ios@^9.0.0 @capacitor/android@^9.0.0 @capgo/capacitor-speech-recognition@^9.0.0
+npx cap sync
+```
+
+Capacitor 9 needs Node.js 24+, iOS 16+ (Xcode 27) and Android minSdk 26 / compileSdk 37. Follow the official [Capacitor 9 update guide](https://capacitorjs.com/docs/updating/9-0) for the app side changes.
+
+No plugin API was removed: the JavaScript API of v9 is the same as v8.
+
 <!-- capgo-related-plugins:start -->
 ## Related Capgo Plugins
 
@@ -251,7 +263,9 @@ Add the following keys to your app `Info.plist`:
 
 <!-- capgo-related-plugins:end -->
 
-## API
+<a id="api"></a>
+
+## Capacitor Speech Recognition plugin API
 
 <docgen-index>
 
@@ -580,7 +594,7 @@ addListener(eventName: 'audioLevel', listenerFunc: (event: SpeechRecognitionAudi
 
 Listen for live microphone input level while recognition is active.
 
-Emits roughly 10–20 times per second with a normalized `0..1` level.
+Emits roughly 10 to 20 times per second with a normalized `0..1` level.
 No events are emitted when recognition is idle.
 
 iOS and Android only. Web accepts listener registration but does not emit events.
@@ -646,7 +660,7 @@ Configure how the recognizer behaves when calling {@link SpeechRecognitionPlugin
 | **`popup`**                  | <code>boolean</code>                 | When `true`, Android shows the OS speech dialog instead of running inline recognition. Defaults to `false`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |                    |        |
 | **`partialResults`**         | <code>boolean</code>                 | Emits partial transcription updates through the `partialResults` listener while audio is captured.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |                    |        |
 | **`addPunctuation`**         | <code>boolean</code>                 | Enables native punctuation handling where supported (iOS 16+).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |                    |        |
-| **`contextualStrings`**      | <code>string[]</code>                | Words or phrases that should be recognized more accurately by native speech APIs. On iOS, these are passed to `SFSpeechRecognitionRequest.contextualStrings` when the plugin uses the legacy `SFSpeechRecognizer` path. That path is the default on all iOS versions, the fallback below iOS 26, and still available on iOS 26+ either by leaving `useOnDeviceRecognition` disabled or by setting `preferLegacyRecognizer` — so contextual strings and on-device recognition can be used together. On iOS 26+, when the plugin uses the `SpeechAnalyzer` path, the same strings are passed through `AnalysisContext.contextualStrings` via `SpeechAnalyzer.setContext(_:)`. Ignored by Android.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |                    |        |
+| **`contextualStrings`**      | <code>string[]</code>                | Words or phrases that should be recognized more accurately by native speech APIs. On iOS, these are passed to `SFSpeechRecognitionRequest.contextualStrings` when the plugin uses the legacy `SFSpeechRecognizer` path. That path is the default on all iOS versions, the fallback below iOS 26, and still available on iOS 26+ either by leaving `useOnDeviceRecognition` disabled or by setting `preferLegacyRecognizer`, so contextual strings and on-device recognition can be used together. On iOS 26+, when the plugin uses the `SpeechAnalyzer` path, the same strings are passed through `AnalysisContext.contextualStrings` via `SpeechAnalyzer.setContext(_:)`. Ignored by Android.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |                    |        |
 | **`useOnDeviceRecognition`** | <code>boolean</code>                 | Opt in to the platform's newer on-device recognition path when available. On iOS 26+, this uses Apple's `SpeechAnalyzer` pipeline with `SpeechTranscriber`, or with `DictationTranscriber` when `iosTranscriber` is `'dictation'`. On recent Android versions, this uses the on-device `SpeechRecognizer` path. It is intentionally opt-in so existing apps keep the legacy flow unless they choose to roll out the new behavior. On iOS, leaving this disabled keeps `SFSpeechRecognizer` on every supported OS version. On the legacy `SFSpeechRecognizer` path, enabling this rejects with `ON_DEVICE_RECOGNITION_UNAVAILABLE` when on-device recognition is not supported for the locale. On iOS 26+, enabling this without `preferLegacyRecognizer` uses the modern `SpeechAnalyzer` path when available; otherwise recognition falls back to the legacy path with the same rejection rule. Use {@link SpeechRecognitionPlugin.isOnDeviceRecognitionAvailable} before enabling it in production. Platform SDK docs: iOS: [Speech](https://developer.apple.com/documentation/speech), [SpeechAnalyzer](https://developer.apple.com/documentation/speech/speechanalyzer), [SpeechTranscriber](https://developer.apple.com/documentation/speech/speechtranscriber), [DictationTranscriber](https://developer.apple.com/documentation/speech/dictationtranscriber) Android: [SpeechRecognizer](https://developer.android.com/reference/android/speech/SpeechRecognizer) Defaults to `false`. |                    |        |
 | **`iosTranscriber`**         | <code>'speech' \| 'dictation'</code> | iOS 26+ only: choose which Apple transcriber the `SpeechAnalyzer` path uses. - `'speech'` uses `SpeechTranscriber` (default). - `'dictation'` uses `DictationTranscriber` with the `progressiveShortDictation` preset, the model behind keyboard dictation. For apps that dictate into a text field it can give faster in-progress results and better punctuation and accuracy. Only applies when the `SpeechAnalyzer` path is in use (see `useOnDeviceRecognition`). Ignored on Android, on web, on iOS versions below 26 and on the legacy `SFSpeechRecognizer` path. Locale support is checked against the chosen transcriber when recognition starts. Neither locale API takes this option: on the iOS 26+ path `isOnDeviceRecognitionAvailable` checks `SpeechTranscriber` locales, and `getSupportedLanguages` lists `SFSpeechRecognizer` locales. Platform SDK docs: iOS: [DictationTranscriber](https://developer.apple.com/documentation/speech/dictationtranscriber) Defaults to `'speech'`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |                    |        |
 | **`preferLegacyRecognizer`** | <code>boolean</code>                 | iOS only: skip the modern `SpeechAnalyzer` path even when it is available, so that `useOnDeviceRecognition` applies to `SFSpeechRecognizer` (`requiresOnDeviceRecognition`) instead. Useful on iOS 26 devices where the modern path starts and stops a session without ever emitting `partialResults`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | <code>false</code> | 8.1.11 |

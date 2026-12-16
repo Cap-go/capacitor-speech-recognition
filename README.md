@@ -11,7 +11,7 @@ Turn speech into text in your Capacitor app with low latency, live partial resul
 <div align="center">
   <p><b>Capgo</b>: push fixes to your Capacitor users in minutes, build signed iOS and Android apps without a Mac, and roll back in one click.</p>
   <h2><a href="https://capgo.app/register/?ref=plugin_speech_recognition">➡️ Get started for free</a></h2>
-  <p>14-day unlimited free trial. No credit card required</p>
+  <p>14-day free trial</p>
 </div>
 
 > 🤖 **Building with an AI coding agent?** Install [Capgo skills](https://capgo.app/skills/?ref=plugin_speech_recognition) so Claude Code, Codex, Cursor, Copilot, or Gemini CLI know how to install and use `@capgo/capacitor-speech-recognition` in your Capacitor app: `npx skills add Cap-go/capgo-skills`. Then ask your agent: *"Add @capgo/capacitor-speech-recognition to my Capacitor app and wire it up."* [Agent setup guides](https://capgo.app/agents/?ref=plugin_speech_recognition) · [Hosted MCP](https://capgo.app/docs/ai/mcp/?ref=plugin_speech_recognition)

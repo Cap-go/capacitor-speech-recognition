@@ -4,7 +4,7 @@
 
 Turn speech into text in your Capacitor app with low latency, live partial results and the native recognizers on iOS and Android.
 
-`@capgo/capacitor-speech-recognition` is a Capacitor plugin for iOS and Android, usable in Ionic and plain Capacitor apps. It is a maintained alternative to `@capacitor-community/speech-recognition` with the same TypeScript definitions plus extra options.
+`@capgo/capacitor-speech-recognition` is a Capacitor plugin for iOS and Android, usable in Ionic and plain Capacitor apps. It is a maintained alternative to `@capacitor-community/speech-recognition` with a similar TypeScript API plus extra options.
 
 <a href="https://capgo.app/?ref=plugin_speech_recognition"><img src="https://capgo.app/readme-banner.svg?repo=Cap-go/capacitor-speech-recognition" alt="Capgo - Build Capacitor apps with AI, ship updates instantly" /></a>
 
@@ -50,7 +50,7 @@ This package starts from the excellent [`capacitor-community/speech-recognition`
 - ✅ **Merged community PRs**, punctuation toggles on iOS (PR #74), segmented results & silence handling on Android (PR #104), and the `recognitionRequest` safety fix (PR #105) ship out-of-the-box.
 - 🚀 **New Capgo features**, configurable silence windows, streaming segment listeners, consistent permission helpers, and a refreshed example app.
 - 🛠️ **Active maintenance**, same conventions as all Capgo plugins (SPM, Podspec, workflows, example app) so it tracks Capacitor major versions without bit-rot.
-- 📦 **Drop-in migration**, TypeScript definitions remain compatible with the community plugin while exposing the extra options (`addPunctuation`, `allowForSilence`, `segmentResults`, etc.).
+- 📦 **Easy migration**, the TypeScript API stays close to the community plugin while exposing the extra options (`addPunctuation`, `allowForSilence`, `segmentResults`, etc.). One difference: `matches` is optional in the `partialResults` event here, so strictly typed listeners may need a small change.
 
 ## Documentation
 

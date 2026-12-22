@@ -65,7 +65,7 @@ jobs:
           distribution: 'zulu'
           java-version: '21'
       - name: Check Java 21
-        uses: Cap-go/.github/actions/check-java-21@main
+        uses: Cap-go/.github/actions/check-java-21@cursor/check-java-21-cache-a92e
       - name: Build
         id: build_code
         run: bun run verify:android

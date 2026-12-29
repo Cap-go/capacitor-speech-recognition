@@ -391,4 +391,64 @@ final class SpeechRecognitionPluginTests: XCTestCase {
         XCTAssertEqual(winners, 1)
         XCTAssertFalse(once.claim())
     }
+
+    func testSpeechAnalyzerPendingLocaleRelease_timeoutKeepsFenceArmedUntilCompletion() async throws {
+        guard #available(iOS 26.0, *) else {
+            throw XCTSkip("SpeechAnalyzer needs iOS 26")
+        }
+        let pendingRelease = SpeechAnalyzerPendingLocaleRelease()
+        let releaseGate = AsyncTestGate()
+        let tracked = pendingRelease.track {
+            await releaseGate.awaitRelease()
+        }
+
+        XCTAssertTrue(pendingRelease.hasPending)
+        let firstWait = await pendingRelease.waitForPending(deadline: .milliseconds(100))
+        XCTAssertFalse(firstWait)
+        XCTAssertTrue(pendingRelease.hasPending)
+
+        let secondWait = await pendingRelease.waitForPending(deadline: .milliseconds(100))
+        XCTAssertFalse(secondWait)
+        XCTAssertTrue(pendingRelease.hasPending)
+
+        releaseGate.release()
+        await tracked.value
+
+        XCTAssertFalse(pendingRelease.hasPending)
+        let afterCompletion = await pendingRelease.waitForPending(deadline: .seconds(1))
+        XCTAssertTrue(afterCompletion)
+    }
+
+    func testSpeechAnalyzerPendingLocaleRelease_completingOneTaskKeepsOtherInFlightTaskTracked() async throws {
+        guard #available(iOS 26.0, *) else {
+            throw XCTSkip("SpeechAnalyzer needs iOS 26")
+        }
+        let pendingRelease = SpeechAnalyzerPendingLocaleRelease()
+        let slowGate = AsyncTestGate()
+        let fastGate = AsyncTestGate()
+        let slowTask = pendingRelease.track {
+            await slowGate.awaitRelease()
+        }
+        let fastTask = pendingRelease.track {
+            await fastGate.awaitRelease()
+        }
+
+        fastGate.release()
+        await fastTask.value
+
+        XCTAssertTrue(pendingRelease.hasPending)
+        let waitWhileSlowRunning = await pendingRelease.waitForPending(deadline: .milliseconds(100))
+        XCTAssertFalse(waitWhileSlowRunning)
+        XCTAssertTrue(pendingRelease.hasPending)
+
+        let finalWaitTask = Task {
+            await pendingRelease.waitForPending(deadline: .seconds(2))
+        }
+        slowGate.release()
+        await slowTask.value
+
+        let finalWait = await finalWaitTask.value
+        XCTAssertTrue(finalWait)
+        XCTAssertFalse(pendingRelease.hasPending)
+    }
 }

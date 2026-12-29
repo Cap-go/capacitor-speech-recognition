@@ -229,23 +229,66 @@ final class SpeechAnalyzerDeadlineGate: @unchecked Sendable {
     }
 }
 
-/// A `releaseLocales()` that outlived its deadline. Reservations are app-wide, so the next session
-/// waits (bounded) for it; otherwise it could remove the reservation that session just reused.
+/// Tracks in-flight `releaseLocales()` work across sessions. Locale reservations are app-wide, so a
+/// replacement session must wait (bounded) for any pending release before inspecting or reusing
+/// `AssetInventory.reservedLocales`. Entries stay tracked until their own task finishes so a timed-out
+/// wait never disarms the fence for later starts.
 @available(iOS 26.0, *)
-private final class SpeechAnalyzerPendingLocaleRelease: @unchecked Sendable {
+final class SpeechAnalyzerPendingLocaleRelease: @unchecked Sendable {
     static let shared = SpeechAnalyzerPendingLocaleRelease()
+    static let defaultWaitDeadline: Duration = .seconds(1)
     private let lock = NSLock()
-    private var pending: Task<Void, Never>?
+    private var nextID: UInt64 = 0
+    private var pending: [UInt64: Task<Void, Never>] = [:]
 
-    func set(_ task: Task<Void, Never>) {
+    var hasPending: Bool {
         lock.lock(); defer { lock.unlock() }
-        pending = task
+        return !pending.isEmpty
     }
 
-    func take() -> Task<Void, Never>? {
+    @discardableResult
+    func track(_ operation: @escaping @Sendable () async -> Void) -> Task<Void, Never> {
+        lock.lock()
+        let id = nextID
+        nextID &+= 1
+        let trackedTask = Task { [weak self] in
+            defer { self?.remove(id) }
+            await operation()
+        }
+        pending[id] = trackedTask
+        lock.unlock()
+        return trackedTask
+    }
+
+    func waitForPending(deadline: Duration) async -> Bool {
+        guard hasPending else {
+            return true
+        }
+
+        return await SpeechAnalyzerDeadline.run(deadline: deadline) { [weak self] in
+            while let self, !Task.isCancelled {
+                let tasks = self.snapshotPendingTasks()
+                if tasks.isEmpty {
+                    return
+                }
+                for task in tasks {
+                    guard !Task.isCancelled else {
+                        return
+                    }
+                    await task.value
+                }
+            }
+        }
+    }
+
+    private func snapshotPendingTasks() -> [Task<Void, Never>] {
         lock.lock(); defer { lock.unlock() }
-        defer { pending = nil }
-        return pending
+        return Array(pending.values)
+    }
+
+    private func remove(_ id: UInt64) {
+        lock.lock(); defer { lock.unlock() }
+        pending.removeValue(forKey: id)
     }
 }
 
@@ -535,40 +578,44 @@ final class SpeechAnalyzerRecognitionSession {
         // abandon() and stage entry share one lock and abandon() runs before the timeout path resumes, so
         // a stage is either entered before the timeout (then cancelAndFinishNow() below intentionally
         // overlaps it) or never entered.
-        let finishedInTime = await SpeechAnalyzerDeadline.run(deadline: Self.teardownFinalizeDeadline, onTimeout: { progress.abandon() }) {
-            guard progress.enter("waitUntilIdle") else {
-                return
-            }
-            await audioBuffers.waitUntilIdle()
-            SpeechAnalyzerTeardownLog.stage("waitUntilIdle", since: teardownStart)
-
-            guard progress.enter("finalizeAndFinishThroughEndOfInput") else {
-                return
-            }
-
-            inputContinuation?.finish()
-            do {
-                try await analyzer?.finalizeAndFinishThroughEndOfInput()
-            } catch {
-                // Best-effort shutdown. The plugin still needs native cleanup to succeed.
-                progress.markFinalizeFailed()
-                await analyzer?.cancelAndFinishNow()
-            }
-            SpeechAnalyzerTeardownLog.stage("finalizeAndFinishThroughEndOfInput", since: teardownStart)
-
-            if let drainingTask {
-                guard progress.enter("drainResults") else {
+        let finishedInTime = await SpeechAnalyzerDeadline.run(
+            deadline: Self.teardownFinalizeDeadline,
+            onTimeout: { progress.abandon() },
+            operation: {
+                guard progress.enter("waitUntilIdle") else {
                     return
                 }
-                if !progress.didFinalizeCleanly {
-                    drainingTask.cancel()
+                await audioBuffers.waitUntilIdle()
+                SpeechAnalyzerTeardownLog.stage("waitUntilIdle", since: teardownStart)
+
+                guard progress.enter("finalizeAndFinishThroughEndOfInput") else {
+                    return
                 }
-                if !callerIsResultTask {
-                    _ = await drainingTask.value
+
+                inputContinuation?.finish()
+                do {
+                    try await analyzer?.finalizeAndFinishThroughEndOfInput()
+                } catch {
+                    // Best-effort shutdown. The plugin still needs native cleanup to succeed.
+                    progress.markFinalizeFailed()
+                    await analyzer?.cancelAndFinishNow()
                 }
-                SpeechAnalyzerTeardownLog.stage("drainResults", since: teardownStart)
+                SpeechAnalyzerTeardownLog.stage("finalizeAndFinishThroughEndOfInput", since: teardownStart)
+
+                if let drainingTask {
+                    guard progress.enter("drainResults") else {
+                        return
+                    }
+                    if !progress.didFinalizeCleanly {
+                        drainingTask.cancel()
+                    }
+                    if !callerIsResultTask {
+                        _ = await drainingTask.value
+                    }
+                    SpeechAnalyzerTeardownLog.stage("drainResults", since: teardownStart)
+                }
             }
-        }
+        )
 
         if !finishedInTime {
             SpeechAnalyzerTeardownLog.deadlineFired(progress.stage, deadline: Self.teardownFinalizeDeadline, since: teardownStart)
@@ -593,14 +640,15 @@ final class SpeechAnalyzerRecognitionSession {
         transcriber = nil
 
         let manager = modelManager
-        let releaseTask = Task { await manager.releaseLocales() }
+        let releaseTask = SpeechAnalyzerPendingLocaleRelease.shared.track {
+            await manager.releaseLocales()
+        }
         let released = await SpeechAnalyzerDeadline.run(deadline: Self.teardownReleaseLocalesDeadline) {
             await releaseTask.value
         }
         if released {
             SpeechAnalyzerTeardownLog.stage("releaseLocales", since: teardownStart)
         } else {
-            SpeechAnalyzerPendingLocaleRelease.shared.set(releaseTask)
             SpeechAnalyzerTeardownLog.deadlineFired("releaseLocales", deadline: Self.teardownReleaseLocalesDeadline, since: teardownStart)
         }
 
@@ -669,10 +717,14 @@ private actor SpeechAnalyzerModelManager {
     }
 
     private func reserveLocaleIfNeeded(_ locale: Locale) async throws {
-        if let lateRelease = SpeechAnalyzerPendingLocaleRelease.shared.take() {
-            _ = await SpeechAnalyzerDeadline.run(deadline: .seconds(1)) {
-                await lateRelease.value
-            }
+        let waitStart = ContinuousClock.now
+        let waitDeadline = SpeechAnalyzerPendingLocaleRelease.defaultWaitDeadline
+        let pendingReleased = await SpeechAnalyzerPendingLocaleRelease.shared.waitForPending(deadline: waitDeadline)
+        guard pendingReleased else {
+            SpeechAnalyzerTeardownLog.deadlineFired("pendingReleaseLocales", deadline: waitDeadline, since: waitStart)
+            throw SpeechAnalyzerRecognitionError.setupFailed(
+                "Previous speech recognition locale cleanup is still in progress."
+            )
         }
         let target = SpeechAnalyzerRecognitionSupport.normalizedIdentifier(for: locale)
         let existingReservations = await AssetInventory.reservedLocales

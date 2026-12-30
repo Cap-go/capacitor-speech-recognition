@@ -869,3 +869,131 @@ private final class StubModernRecognitionSession: ModernRecognitionSession {
         stopCallCount += 1
     }
 }
+
+@available(iOS 26.0, *)
+final class SpeechAnalyzerStartupAndLocaleTests: XCTestCase {
+    func testLocaleOwnership_protectsSuccessorAndHostOwnedLocales() async throws {
+        let locale = Locale(identifier: "en-US")
+        let backend = StubLocaleBackend()
+        let ownership = SpeechAnalyzerLocaleOwnership(backend: backend)
+
+        let leaseA = try await ownership.acquire(locale: locale)
+        let leaseB = try await ownership.acquire(locale: locale)
+        XCTAssertNotNil(leaseA)
+        XCTAssertNotNil(leaseB)
+        let activeBoth = await ownership.activeLeaseCount(for: "en-US")
+        XCTAssertEqual(activeBoth, 2)
+
+        if let leaseA { await ownership.release(leaseA) }
+        let releasesA = await backend.releaseCount
+        let reservedA = await backend.reservedLocales()
+        XCTAssertEqual(releasesA, 0)
+        XCTAssertEqual(reservedA.count, 1)
+        if let leaseB { await ownership.release(leaseB) }
+        let releasesB = await backend.releaseCount
+        let reservedB = await backend.reservedLocales()
+        XCTAssertEqual(releasesB, 1)
+        XCTAssertTrue(reservedB.isEmpty)
+        let hostBackend = StubLocaleBackend(initialReserved: [locale])
+        let hostLease = try await SpeechAnalyzerLocaleOwnership(backend: hostBackend).acquire(locale: locale)
+        XCTAssertNil(hostLease)
+        let hostReleases = await hostBackend.releaseCount
+        XCTAssertEqual(hostReleases, 0)
+    }
+
+    @MainActor
+    func testStartupLifecycle_fencesAbortedStartupAndCleansUpStaleThrow() async throws {
+        let locale = Locale(identifier: "en-US")
+        let pending = SpeechAnalyzerPendingLocaleRelease()
+        let backend = StubLocaleBackend()
+        let ownership = SpeechAnalyzerLocaleOwnership(backend: backend)
+        let lifecycle = SpeechAnalyzerStartupLifecycle(pendingLocaleRelease: pending)
+        let reservedGate = AsyncTestGate()
+        let resumeGate = AsyncTestGate()
+        var heldLease: SpeechAnalyzerLocaleOwnership.Lease?
+
+        let session = StubModernRecognitionSession {
+            try await lifecycle.runStartup {
+                heldLease = try await ownership.acquire(locale: locale)
+                reservedGate.release()
+                await resumeGate.awaitRelease()
+                throw SpeechAnalyzerRecognitionError.setupFailed("format failed")
+            } cleanup: {
+                guard let lease = heldLease else { return }
+                heldLease = nil
+                _ = await pending.trackAndWait(deadline: .seconds(1)) { await ownership.release(lease) }
+            }
+        }
+        let startTask = Task { @MainActor in
+            await ModernRecognitionStartRunner.run(
+                session: session,
+                isCurrent: { !lifecycle.isStopRequested },
+                onStartSucceeded: { XCTFail("Aborted startup must not succeed") },
+                onStartFailed: { _ in XCTFail("Stale error must be suppressed after cleanup") }
+            )
+        }
+        await reservedGate.awaitRelease()
+        lifecycle.markStopRequested()
+        lifecycle.fencePendingStartupIfNeeded()
+        XCTAssertTrue(pending.hasPending)
+
+        let waitB = Task { await pending.waitForPending(deadline: .seconds(2)) }
+        resumeGate.release()
+        await startTask.value
+        let waited = await waitB.value
+        XCTAssertTrue(waited)
+        XCTAssertFalse(pending.hasPending)
+        let remaining = await backend.reservedLocales()
+        XCTAssertTrue(remaining.isEmpty)
+    }
+
+    @MainActor
+    func testStartupLifecycle_cleansUpCurrentThrownExitBeforePropagating() async throws {
+        let locale = Locale(identifier: "en-US")
+        let pending = SpeechAnalyzerPendingLocaleRelease()
+        let backend = StubLocaleBackend()
+        let ownership = SpeechAnalyzerLocaleOwnership(backend: backend)
+        let lifecycle = SpeechAnalyzerStartupLifecycle(pendingLocaleRelease: pending)
+        var heldLease: SpeechAnalyzerLocaleOwnership.Lease?
+        do {
+            try await lifecycle.runStartup {
+                heldLease = try await ownership.acquire(locale: locale)
+                throw SpeechAnalyzerRecognitionError.setupFailed("context failed")
+            } cleanup: {
+                if let lease = heldLease {
+                    heldLease = nil
+                    await ownership.release(lease)
+                }
+            }
+            XCTFail("Expected startup error to propagate")
+        } catch {
+            let remaining = await backend.reservedLocales()
+            XCTAssertTrue(remaining.isEmpty)
+        }
+    }
+
+    func testPendingLocaleRelease_expiredResolvedWaiterDoesNotRearmWithoutTimer() async {
+        let pending = SpeechAnalyzerPendingLocaleRelease()
+        let firstGate = AsyncTestGate()
+        let secondGate = AsyncTestGate()
+        let firstTask = pending.track { await firstGate.awaitRelease() }
+        pending.beforeRegisterWaiterForTesting = {
+            firstGate.release()
+            await firstTask.value
+            try? await Task.sleep(for: .milliseconds(80))
+            pending.track { await secondGate.awaitRelease() }
+        }
+        let started = ContinuousClock.now
+        let result = await pending.waitForPending(deadline: .milliseconds(25))
+        XCTAssertFalse(result)
+        XCTAssertLessThan(ContinuousClock.now - started, .seconds(1))
+        XCTAssertEqual(pending.activeWaiterCount, 0)
+        XCTAssertTrue(pending.hasPending)
+
+        pending.beforeRegisterWaiterForTesting = nil
+        secondGate.release()
+        let afterSecond = await pending.waitForPending(deadline: .seconds(1))
+        XCTAssertTrue(afterSecond)
+        XCTAssertFalse(pending.hasPending)
+    }
+}

@@ -10,9 +10,14 @@ final class SpeechAnalyzerPendingLocaleRelease: @unchecked Sendable {
     static let shared = SpeechAnalyzerPendingLocaleRelease()
     static let defaultWaitDeadline: Duration = .seconds(1)
 
+    struct PendingToken: Sendable {
+        fileprivate let id: UInt64
+    }
+
     private struct WaiterEntry {
         let targetID: UInt64?
         var state: WaiterState
+        var expired = false
     }
 
     private enum WaiterState {
@@ -26,6 +31,20 @@ final class SpeechAnalyzerPendingLocaleRelease: @unchecked Sendable {
     private var pendingIDs = Set<UInt64>()
     private var nextWaiterID: UInt64 = 0
     private var waiters: [UInt64: WaiterEntry] = [:]
+    private var beforeRegisterWaiterHook: (@Sendable () async -> Void)?
+
+    internal var beforeRegisterWaiterForTesting: (@Sendable () async -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return beforeRegisterWaiterHook
+        }
+        set {
+            lock.lock()
+            beforeRegisterWaiterHook = newValue
+            lock.unlock()
+        }
+    }
 
     var hasPending: Bool {
         lock.lock()
@@ -37,6 +56,22 @@ final class SpeechAnalyzerPendingLocaleRelease: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return waiters.count
+    }
+
+    /// Registers a pending release synchronously before `stop()` settles.
+    /// Call `finishPending(_:)` once cleanup finishes (or no cleanup is needed).
+    func beginPending() -> PendingToken {
+        lock.lock()
+        let id = nextID
+        nextID &+= 1
+        pendingIDs.insert(id)
+        lock.unlock()
+        return PendingToken(id: id)
+    }
+
+    /// Completes a token previously created with `beginPending()`. Idempotent.
+    func finishPending(_ token: PendingToken) {
+        complete(token.id)
     }
 
     @discardableResult
@@ -108,6 +143,10 @@ final class SpeechAnalyzerPendingLocaleRelease: @unchecked Sendable {
             self?.cancelWaiter(waiterID)
         }
 
+        if let hook = beforeRegisterWaiterForTesting {
+            await hook()
+        }
+
         let completed = await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
                 self.registerWaiter(waiterID, continuation: continuation)
@@ -154,7 +193,7 @@ final class SpeechAnalyzerPendingLocaleRelease: @unchecked Sendable {
                 waiters.removeValue(forKey: waiterID)
                 return true
             }
-            if Task.isCancelled {
+            if entry.expired || Task.isCancelled {
                 waiters.removeValue(forKey: waiterID)
                 return false
             }
@@ -168,12 +207,16 @@ final class SpeechAnalyzerPendingLocaleRelease: @unchecked Sendable {
         let continuationToResume: CheckedContinuation<Bool, Never>?
         switch waiters[waiterID]?.state {
         case .armed:
+            waiters[waiterID]?.expired = true
             waiters[waiterID]?.state = .resolved(false)
             continuationToResume = nil
         case .waiting(let stored):
             waiters.removeValue(forKey: waiterID)
             continuationToResume = stored
-        case .resolved, .none:
+        case .resolved(true):
+            waiters[waiterID]?.expired = true
+            continuationToResume = nil
+        case .resolved(false), .none:
             continuationToResume = nil
         }
         lock.unlock()
@@ -183,7 +226,10 @@ final class SpeechAnalyzerPendingLocaleRelease: @unchecked Sendable {
 
     private func complete(_ id: UInt64) {
         lock.lock()
-        pendingIDs.remove(id)
+        guard pendingIDs.remove(id) != nil else {
+            lock.unlock()
+            return
+        }
         var continuationsToResume: [CheckedContinuation<Bool, Never>] = []
         let satisfiedWaiters = waiters.filter { isSatisfiedLocked(targetID: $0.value.targetID) }
         for (waiterID, entry) in satisfiedWaiters {

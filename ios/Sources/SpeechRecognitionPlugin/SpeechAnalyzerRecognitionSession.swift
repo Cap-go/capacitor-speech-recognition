@@ -275,6 +275,7 @@ final class SpeechAnalyzerRecognitionSession: ModernRecognitionSession {
     private let contextualStrings: [String]
     private let processingActor = SpeechAnalyzerAudioProcessingActor()
     private let modelManager = SpeechAnalyzerModelManager()
+    private let startupLifecycle = SpeechAnalyzerStartupLifecycle()
 
     private lazy var audioEngine = AVAudioEngine()
     private var transcriber: SpeechAnalyzerTranscriber?
@@ -284,7 +285,6 @@ final class SpeechAnalyzerRecognitionSession: ModernRecognitionSession {
     private var resultTask: Task<Void, Never>?
     private let inFlightAudioBuffers = InFlightAudioBufferCounter()
     private var hasInstalledTap = false
-    private var isStopRequested = false
     private var isTearingDown = false
     private var sharedTeardownTask: Task<Void, Never>?
     private var isAudioSessionActive = false
@@ -317,70 +317,83 @@ final class SpeechAnalyzerRecognitionSession: ModernRecognitionSession {
     }
 
     func start() async throws {
-        guard transcriberKind.isAvailable else {
-            throw SpeechAnalyzerRecognitionError.unavailable
-        }
+        try await startupLifecycle.runStartup {
+            guard transcriberKind.isAvailable else {
+                throw SpeechAnalyzerRecognitionError.unavailable
+            }
 
-        guard await SpeechAnalyzerRecognitionSupport.supports(locale: locale, kind: transcriberKind) else {
-            throw SpeechAnalyzerRecognitionError.unsupportedLocale(
-                SpeechAnalyzerRecognitionSupport.normalizedIdentifier(for: locale)
+            guard await SpeechAnalyzerRecognitionSupport.supports(locale: locale, kind: transcriberKind) else {
+                throw SpeechAnalyzerRecognitionError.unsupportedLocale(
+                    SpeechAnalyzerRecognitionSupport.normalizedIdentifier(for: locale)
+                )
+            }
+            try startupLifecycle.checkNotStopped()
+
+            let transcriber = SpeechAnalyzerTranscriber(
+                kind: transcriberKind,
+                locale: locale,
+                includePartialResults: includePartialResults
             )
+
+            self.transcriber = transcriber
+            try await modelManager.ensureModel(
+                for: transcriber.module,
+                kind: transcriberKind,
+                locale: locale,
+                stopSignal: startupLifecycle.stopSignal
+            )
+            try startupLifecycle.checkNotStopped()
+
+            let modules: [any SpeechModule] = [transcriber.module]
+            guard let bestFormat = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: modules) else {
+                throw SpeechAnalyzerRecognitionError.setupFailed("Unable to determine a compatible analyzer format.")
+            }
+            try startupLifecycle.checkNotStopped()
+
+            analyzerFormat = bestFormat
+
+            let analyzer = SpeechAnalyzer(modules: modules)
+            self.analyzer = analyzer
+
+            if !contextualStrings.isEmpty {
+                let analysisContext = AnalysisContext()
+                analysisContext.contextualStrings[.general] = contextualStrings
+                try await analyzer.setContext(analysisContext)
+                try startupLifecycle.checkNotStopped()
+            }
+
+            let (inputSequence, inputContinuation) = AsyncStream<AnalyzerInput>.makeStream()
+            analyzerInputContinuation = inputContinuation
+
+            try await analyzer.start(inputSequence: inputSequence)
+            try startupLifecycle.checkNotStopped()
+            try configureAudioSession()
+            try startAudioStreaming()
+            startResultTask(for: transcriber)
+            onListeningStarted?()
+        } cleanup: {
+            await self.cleanUpAbortedStartup()
         }
-        try await abortStartupIfStopped()
-
-        let transcriber = SpeechAnalyzerTranscriber(
-            kind: transcriberKind,
-            locale: locale,
-            includePartialResults: includePartialResults
-        )
-
-        self.transcriber = transcriber
-        try await modelManager.ensureModel(for: transcriber.module, kind: transcriberKind, locale: locale)
-        try await abortStartupIfStopped()
-
-        let modules: [any SpeechModule] = [transcriber.module]
-        guard let bestFormat = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: modules) else {
-            throw SpeechAnalyzerRecognitionError.setupFailed("Unable to determine a compatible analyzer format.")
-        }
-        try await abortStartupIfStopped()
-
-        analyzerFormat = bestFormat
-
-        let analyzer = SpeechAnalyzer(modules: modules)
-        self.analyzer = analyzer
-
-        if !contextualStrings.isEmpty {
-            let analysisContext = AnalysisContext()
-            analysisContext.contextualStrings[.general] = contextualStrings
-            try await analyzer.setContext(analysisContext)
-            try await abortStartupIfStopped()
-        }
-
-        let (inputSequence, inputContinuation) = AsyncStream<AnalyzerInput>.makeStream()
-        analyzerInputContinuation = inputContinuation
-
-        try await analyzer.start(inputSequence: inputSequence)
-        try await abortStartupIfStopped()
-        startResultTask(for: transcriber)
-        try configureAudioSession()
-        try startAudioStreaming()
-        onListeningStarted?()
     }
 
     func stop() async {
-        isStopRequested = true
+        startupLifecycle.markStopRequested()
         await requestTeardown(notifyStopped: true, callerIsResultTask: false)
     }
 
-    private func abortStartupIfStopped() async throws {
-        guard isStopRequested else {
-            return
-        }
-        await cleanUpAbortedStartup()
-        throw CancellationError()
-    }
-
     private func cleanUpAbortedStartup() async {
+        if hasInstalledTap {
+            if audioEngine.isRunning {
+                audioEngine.stop()
+            }
+            audioEngine.inputNode.removeTap(onBus: 0)
+            hasInstalledTap = false
+        }
+
+        let drainingTask = resultTask
+        resultTask = nil
+        drainingTask?.cancel()
+
         let analyzer = self.analyzer
         let inputContinuation = analyzerInputContinuation
         inputContinuation?.finish()
@@ -403,6 +416,8 @@ final class SpeechAnalyzerRecognitionSession: ModernRecognitionSession {
                 await manager.releaseLocales()
             }
         }
+
+        deactivateAudioSessionIfNeeded()
     }
 
     private func requestTeardown(notifyStopped: Bool, callerIsResultTask: Bool) async {
@@ -414,6 +429,7 @@ final class SpeechAnalyzerRecognitionSession: ModernRecognitionSession {
         }
 
         guard audioEngine.isRunning || resultTask != nil || hasInstalledTap || isTearingDown else {
+            startupLifecycle.fencePendingStartupIfNeeded()
             return
         }
 
@@ -657,17 +673,61 @@ final class SpeechAnalyzerRecognitionSession: ModernRecognitionSession {
 }
 
 @available(iOS 26.0, *)
-private actor SpeechAnalyzerModelManager {
-    private var reservedLocales = Set<String>()
+private struct AssetInventoryLocaleBackend: SpeechAnalyzerLocaleBackend {
+    func reservedLocales() async -> [Locale] {
+        await AssetInventory.reservedLocales
+    }
 
-    func ensureModel(for module: any SpeechModule, kind: SpeechAnalyzerTranscriberKind, locale: Locale) async throws {
+    func reserve(locale: Locale) async throws {
+        try await AssetInventory.reserve(locale: locale)
+    }
+
+    func release(reservedLocale locale: Locale) async {
+        await AssetInventory.release(reservedLocale: locale)
+    }
+
+    func normalizedIdentifier(for locale: Locale) -> String {
+        SpeechAnalyzerRecognitionSupport.normalizedIdentifier(for: locale)
+    }
+}
+
+@available(iOS 26.0, *)
+private extension SpeechAnalyzerLocaleOwnership {
+    static let shared = SpeechAnalyzerLocaleOwnership(
+        backend: AssetInventoryLocaleBackend()
+    )
+}
+
+@available(iOS 26.0, *)
+private actor SpeechAnalyzerModelManager {
+    private let localeOwnership: SpeechAnalyzerLocaleOwnership
+    private let pendingLocaleRelease: SpeechAnalyzerPendingLocaleRelease
+    private var heldLeases: [SpeechAnalyzerLocaleOwnership.Lease] = []
+
+    init(
+        localeOwnership: SpeechAnalyzerLocaleOwnership = .shared,
+        pendingLocaleRelease: SpeechAnalyzerPendingLocaleRelease = .shared
+    ) {
+        self.localeOwnership = localeOwnership
+        self.pendingLocaleRelease = pendingLocaleRelease
+    }
+
+    func ensureModel(
+        for module: any SpeechModule,
+        kind: SpeechAnalyzerTranscriberKind,
+        locale: Locale,
+        stopSignal: SpeechAnalyzerStartupStopSignal
+    ) async throws {
+        try stopSignal.throwIfStopped()
         guard await SpeechAnalyzerRecognitionSupport.supports(locale: locale, kind: kind) else {
             throw SpeechAnalyzerRecognitionError.unsupportedLocale(
                 SpeechAnalyzerRecognitionSupport.normalizedIdentifier(for: locale)
             )
         }
+        try stopSignal.throwIfStopped()
 
         let installedLocales = await kind.installedLocales
+        try stopSignal.throwIfStopped()
         let target = SpeechAnalyzerRecognitionSupport.normalizedIdentifier(for: locale)
         let hasInstalledModel = installedLocales.contains {
             SpeechAnalyzerRecognitionSupport.normalizedIdentifier(for: $0) == target
@@ -675,49 +735,47 @@ private actor SpeechAnalyzerModelManager {
 
         if !hasInstalledModel,
            let installer = try await AssetInventory.assetInstallationRequest(supporting: [module]) {
+            try stopSignal.throwIfStopped()
             try await installer.downloadAndInstall()
         }
 
-        try await reserveLocaleIfNeeded(locale)
+        try await reserveLocaleIfNeeded(locale, stopSignal: stopSignal)
     }
 
     func hasReservedLocales() -> Bool {
-        !reservedLocales.isEmpty
+        !heldLeases.isEmpty
     }
 
     func releaseLocales() async {
-        let allReservedLocales = await AssetInventory.reservedLocales
-        for locale in allReservedLocales {
-            let normalized = SpeechAnalyzerRecognitionSupport.normalizedIdentifier(for: locale)
-            if reservedLocales.contains(normalized) {
-                await AssetInventory.release(reservedLocale: locale)
-                reservedLocales.remove(normalized)
-            }
+        let leases = heldLeases
+        heldLeases.removeAll()
+        for lease in leases {
+            await localeOwnership.release(lease)
         }
     }
 
-    private func reserveLocaleIfNeeded(_ locale: Locale) async throws {
+    private func reserveLocaleIfNeeded(
+        _ locale: Locale,
+        stopSignal: SpeechAnalyzerStartupStopSignal
+    ) async throws {
+        try stopSignal.throwIfStopped()
         let waitStart = ContinuousClock.now
         let waitDeadline = SpeechAnalyzerPendingLocaleRelease.defaultWaitDeadline
-        let pendingReleased = await SpeechAnalyzerPendingLocaleRelease.shared.waitForPending(deadline: waitDeadline)
+        let releaseRegistry = pendingLocaleRelease
+        let pendingReleased = try await stopSignal.runCancellable {
+            await releaseRegistry.waitForPending(deadline: waitDeadline)
+        }
         guard pendingReleased else {
             SpeechAnalyzerTeardownLog.deadlineFired("pendingReleaseLocales", deadline: waitDeadline, since: waitStart)
             throw SpeechAnalyzerRecognitionError.setupFailed(
                 "Previous speech recognition locale cleanup is still in progress."
             )
         }
-        let target = SpeechAnalyzerRecognitionSupport.normalizedIdentifier(for: locale)
-        let existingReservations = await AssetInventory.reservedLocales
-        let hasReservation = existingReservations.contains {
-            SpeechAnalyzerRecognitionSupport.normalizedIdentifier(for: $0) == target
-        }
+        try stopSignal.throwIfStopped()
 
-        if hasReservation {
-            return
+        if let lease = try await localeOwnership.acquire(locale: locale) {
+            heldLeases.append(lease)
         }
-
-        try await AssetInventory.reserve(locale: locale)
-        reservedLocales.insert(target)
     }
 }
 

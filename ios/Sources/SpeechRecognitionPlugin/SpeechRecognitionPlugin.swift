@@ -45,7 +45,7 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
     private var speechRecognizer: SFSpeechRecognizer?
-    private var modernRecognitionSession: AnyObject?
+    private var modernRecognitionSession: (any ModernRecognitionSession)?
     private var activeCall: CAPPluginCall?
     private var currentOptions: RecognitionOptions?
     private var hasInstalledTap = false
@@ -137,22 +137,7 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
 
-        nextSessionId += 1
-        let sessionId = nextSessionId
-        activeSessionId = sessionId
-        activeCall = call
-        currentOptions = options
-        latestPartialMatches = []
-        accumulatedTranscript = ""
-        pendingStopReason = nil
-        emittedStoppingSessionId = nil
-        cancelPendingContinuousRestart()
-
-        emitListeningState(
-            state: "startingListening",
-            sessionId: sessionId,
-            reason: .userStart
-        )
+        let sessionId = activateNewSession(call: call, options: options)
 
         AVAudioSession.sharedInstance().requestRecordPermission { granted in
             guard granted else {
@@ -189,7 +174,7 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
         rejectPendingStartCallIfNeeded(message: "Recognition stopped before final results were produced.")
         setMicrophoneListening(false)
 
-        if #available(iOS 26.0, *), let modernSession = modernRecognitionSession as? SpeechAnalyzerRecognitionSession {
+        if let modernSession = modernRecognitionSession {
             stopModernSessionWithDeadline(modernSession) {
                 self.finishSessionIfNeeded(sessionId: sessionId, reason: .userStop, errorCode: nil, sessionAlreadyStopped: true)
                 call.resolve()
@@ -228,7 +213,7 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
             emitPartialResultEvent(matches: latestPartialMatches, forced: true, includeAccumulatedText: true)
         }
 
-        if #available(iOS 26.0, *), let modernSession = modernRecognitionSession as? SpeechAnalyzerRecognitionSession {
+        if let modernSession = modernRecognitionSession {
             stopModernSessionWithDeadline(modernSession) {
                 self.finishSessionIfNeeded(sessionId: sessionId, reason: .forceStop, errorCode: nil, sessionAlreadyStopped: true)
                 call.resolve()
@@ -491,6 +476,58 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
         }
     }
 
+    private func activateNewSession(call: CAPPluginCall, options: RecognitionOptions) -> Int {
+        nextSessionId += 1
+        let sessionId = nextSessionId
+        activeSessionId = sessionId
+        activeCall = call
+        currentOptions = options
+        latestPartialMatches = []
+        accumulatedTranscript = ""
+        pendingStopReason = nil
+        emittedStoppingSessionId = nil
+        cancelPendingContinuousRestart()
+
+        emitListeningState(
+            state: "startingListening",
+            sessionId: sessionId,
+            reason: .userStart
+        )
+        return sessionId
+    }
+
+    @MainActor
+    func startModernSessionForTesting(
+        _ session: any ModernRecognitionSession,
+        call: CAPPluginCall,
+        partialResults: Bool = false
+    ) -> Task<Void, Never>? {
+        if activeSessionId != nil || isRecognitionActive {
+            call.reject("Speech recognition is already running.")
+            return nil
+        }
+
+        let options = RecognitionOptions(
+            language: "en-US",
+            maxResults: maxDefaultResults,
+            partialResults: partialResults,
+            addPunctuation: false,
+            contextualStrings: [],
+            useOnDeviceRecognition: true,
+            preferLegacyRecognizer: false,
+            continuousPTT: false,
+            useDictationTranscriber: false
+        )
+        let sessionId = activateNewSession(call: call, options: options)
+        return startModernRecognition(
+            session: session,
+            call: call,
+            options: options,
+            sessionId: sessionId,
+            restarting: false
+        )
+    }
+
     @available(iOS 26.0, *)
     @MainActor
     private func beginModernRecognition(
@@ -507,17 +544,80 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
             contextualStrings: options.contextualStrings,
             transcriberKind: options.useDictationTranscriber ? .dictation : .speech
         )
-        modernRecognitionSession = session
+        _ = startModernRecognition(
+            session: session,
+            call: call,
+            options: options,
+            sessionId: sessionId,
+            restarting: restarting
+        )
+    }
 
+    @discardableResult
+    @MainActor
+    private func startModernRecognition(
+        session: any ModernRecognitionSession,
+        call: CAPPluginCall?,
+        options: RecognitionOptions,
+        sessionId: Int,
+        restarting: Bool
+    ) -> Task<Void, Never> {
+        modernRecognitionSession = session
+        configureModernSessionHandlers(session, options: options, sessionId: sessionId, restarting: restarting)
+
+        return Task { @MainActor [weak self, weak session] in
+            guard let self, let session else {
+                return
+            }
+
+            await ModernRecognitionStartRunner.run(
+                session: session,
+                isCurrent: { [weak self, weak session] in
+                    guard let self, let session else {
+                        return false
+                    }
+                    return self.isActiveUnstoppedModernSession(session, sessionId: sessionId)
+                },
+                onStartSucceeded: { [weak self] in
+                    guard let self else {
+                        return
+                    }
+                    if options.partialResults, let call, self.activeCall === call {
+                        self.activeCall = nil
+                        call.resolve()
+                    }
+                },
+                onStartFailed: { [weak self] error in
+                    guard let self else {
+                        return
+                    }
+                    if let call, self.activeCall === call {
+                        self.activeCall = nil
+                        call.reject(error.localizedDescription)
+                    }
+                    self.emitErrorEvent(code: "MODERN_START_FAILED", message: error.localizedDescription, sessionId: sessionId)
+                    self.finishSessionIfNeeded(sessionId: sessionId, reason: .error, errorCode: "MODERN_START_FAILED")
+                }
+            )
+        }
+    }
+
+    @MainActor
+    private func configureModernSessionHandlers(
+        _ session: any ModernRecognitionSession,
+        options: RecognitionOptions,
+        sessionId: Int,
+        restarting: Bool
+    ) {
         session.onAudioLevel = { [weak self, weak session] level in
-            guard let self, let session, self.modernRecognitionSession === session, self.activeSessionId == sessionId else {
+            guard let self, let session, self.isCurrentModernSession(session, sessionId: sessionId) else {
                 return
             }
             self.notifyListeners("audioLevel", data: ["level": level])
         }
 
         session.onListeningStarted = { [weak self, weak session] in
-            guard let self, let session, self.modernRecognitionSession === session, self.activeSessionId == sessionId else {
+            guard let self, let session, self.isCurrentModernSession(session, sessionId: sessionId) else {
                 return
             }
 
@@ -526,7 +626,7 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
         }
 
         session.onListeningStopped = { [weak self, weak session] in
-            guard let self, let session, self.modernRecognitionSession === session, self.activeSessionId == sessionId else {
+            guard let self, let session, self.isCurrentModernSession(session, sessionId: sessionId) else {
                 return
             }
 
@@ -545,59 +645,54 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
         }
 
         session.onResult = { [weak self, weak session] matches, isFinal in
-            guard let self, let session, self.modernRecognitionSession === session, self.activeSessionId == sessionId else {
+            guard let self, let session, self.isCurrentModernSession(session, sessionId: sessionId) else {
                 return
             }
 
-            self.latestPartialMatches = matches
-
-            if isFinal {
-                if self.prepareContinuousRestartIfNeeded(matches: matches, sessionId: sessionId) {
-                    return
-                }
-
-                if options.partialResults {
-                    self.emitPartialResultEvent(
-                        matches: matches,
-                        includeAccumulatedText: !self.accumulatedTranscriptText().isEmpty
-                    )
-                } else {
-                    let startCall = self.activeCall
-                    self.activeCall = nil
-                    startCall?.resolve(["matches": matches])
-                }
-                self.pendingStopReason = self.pendingStopReason ?? .results
-            } else if options.partialResults {
-                self.emitPartialResultEvent(matches: matches)
-            }
+            self.handleModernResult(matches, isFinal: isFinal, options: options, sessionId: sessionId)
         }
 
         session.onError = { [weak self, weak session] error in
-            guard let self, let session, self.modernRecognitionSession === session, self.activeSessionId == sessionId else {
+            guard let self, let session, self.isCurrentModernSession(session, sessionId: sessionId) else {
                 return
             }
 
             self.handleRecognitionError(error, sessionId: sessionId)
         }
+    }
 
-        Task { @MainActor [weak self, weak session] in
-            guard let self, let session, self.modernRecognitionSession === session, self.activeSessionId == sessionId else {
+    private func handleModernResult(_ matches: [String], isFinal: Bool, options: RecognitionOptions, sessionId: Int) {
+        latestPartialMatches = matches
+
+        if isFinal {
+            if prepareContinuousRestartIfNeeded(matches: matches, sessionId: sessionId) {
                 return
             }
 
-            do {
-                try await session.start()
-                if options.partialResults, let call {
-                    call.resolve()
-                    self.activeCall = nil
-                }
-            } catch {
-                call?.reject(error.localizedDescription)
-                self.emitErrorEvent(code: "MODERN_START_FAILED", message: error.localizedDescription, sessionId: sessionId)
-                self.activeCall = nil
-                self.finishSessionIfNeeded(sessionId: sessionId, reason: .error, errorCode: "MODERN_START_FAILED")
+            if options.partialResults {
+                emitPartialResultEvent(
+                    matches: matches,
+                    includeAccumulatedText: !accumulatedTranscriptText().isEmpty
+                )
+            } else {
+                let startCall = activeCall
+                activeCall = nil
+                startCall?.resolve(["matches": matches])
             }
+            pendingStopReason = pendingStopReason ?? .results
+        } else if options.partialResults {
+            emitPartialResultEvent(matches: matches)
         }
+    }
+
+    private func isCurrentModernSession(_ session: any ModernRecognitionSession, sessionId: Int) -> Bool {
+        (modernRecognitionSession as AnyObject?) === (session as AnyObject) && activeSessionId == sessionId
+    }
+
+    private func isActiveUnstoppedModernSession(_ session: any ModernRecognitionSession, sessionId: Int) -> Bool {
+        isCurrentModernSession(session, sessionId: sessionId) &&
+            pendingStopReason != .userStop &&
+            pendingStopReason != .forceStop
     }
 
     private func configureAudioSession() throws {
@@ -691,11 +786,10 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
         cancelPendingContinuousRestart()
         cancelPendingStopFallback()
 
-        if #available(iOS 26.0, *),
-           let modernSession = modernRecognitionSession as? SpeechAnalyzerRecognitionSession,
+        if let modernSession = modernRecognitionSession,
            !sessionAlreadyStopped {
             stopModernSessionWithDeadline(modernSession) {
-                if self.modernRecognitionSession === modernSession {
+                if (self.modernRecognitionSession as AnyObject?) === (modernSession as AnyObject) {
                     self.modernRecognitionSession = nil
                 }
                 self.finalizeFinishedSession(sessionId: sessionId, reason: reason, errorCode: errorCode)
@@ -703,10 +797,9 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
             return
         }
 
-        if #available(iOS 26.0, *),
-           let modernSession = modernRecognitionSession as? SpeechAnalyzerRecognitionSession,
+        if let modernSession = modernRecognitionSession,
            sessionAlreadyStopped,
-           modernRecognitionSession === modernSession {
+           (modernRecognitionSession as AnyObject?) === (modernSession as AnyObject) {
             modernRecognitionSession = nil
         }
 
@@ -716,10 +809,10 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
     /// stop()/forceStop() with no active session id: a modern session stored after its id was cleared
     /// would otherwise keep isRecognitionActive true and reject every start() until relaunch.
     private func resolveAfterClearingOrphanedModernSession(_ call: CAPPluginCall) {
-        if #available(iOS 26.0, *), let orphan = modernRecognitionSession as? SpeechAnalyzerRecognitionSession {
+        if let orphan = modernRecognitionSession {
             setMicrophoneListening(false)
             stopModernSessionWithDeadline(orphan) {
-                if self.modernRecognitionSession === orphan {
+                if (self.modernRecognitionSession as AnyObject?) === (orphan as AnyObject) {
                     self.modernRecognitionSession = nil
                 }
                 call.resolve()
@@ -733,9 +826,8 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
     /// `modernStopDeadline` passes first. COR-4381: a stop that never returned left `activeSessionId`
     /// set and rejected every later start(). `settle` must be safe for a stale session: callers guard
     /// on `activeSessionId == sessionId` and `modernRecognitionSession === session`.
-    @available(iOS 26.0, *)
     private func stopModernSessionWithDeadline(
-        _ session: SpeechAnalyzerRecognitionSession,
+        _ session: any ModernRecognitionSession,
         settle: @escaping @MainActor () -> Void
     ) {
         let once = ModernStopSettleOnce()
@@ -744,7 +836,11 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
             guard !Task.isCancelled, once.claim() else {
                 return
             }
-            SpeechAnalyzerTeardownLog.stopBackstopFired(deadline: Self.modernStopDeadlineSeconds)
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, *) {
+                SpeechAnalyzerTeardownLog.stopBackstopFired(deadline: Self.modernStopDeadlineSeconds)
+            }
+            #endif
             settle()
         }
         Task { @MainActor in
@@ -1047,7 +1143,7 @@ public final class SpeechRecognitionPlugin: CAPPlugin, CAPBridgedPlugin {
             return true
         }
 
-        if #available(iOS 26.0, *), modernRecognitionSession != nil {
+        if modernRecognitionSession != nil {
             return true
         }
 

@@ -229,69 +229,6 @@ final class SpeechAnalyzerDeadlineGate: @unchecked Sendable {
     }
 }
 
-/// Tracks in-flight `releaseLocales()` work across sessions. Locale reservations are app-wide, so a
-/// replacement session must wait (bounded) for any pending release before inspecting or reusing
-/// `AssetInventory.reservedLocales`. Entries stay tracked until their own task finishes so a timed-out
-/// wait never disarms the fence for later starts.
-@available(iOS 26.0, *)
-final class SpeechAnalyzerPendingLocaleRelease: @unchecked Sendable {
-    static let shared = SpeechAnalyzerPendingLocaleRelease()
-    static let defaultWaitDeadline: Duration = .seconds(1)
-    private let lock = NSLock()
-    private var nextID: UInt64 = 0
-    private var pending: [UInt64: Task<Void, Never>] = [:]
-
-    var hasPending: Bool {
-        lock.lock(); defer { lock.unlock() }
-        return !pending.isEmpty
-    }
-
-    @discardableResult
-    func track(_ operation: @escaping @Sendable () async -> Void) -> Task<Void, Never> {
-        lock.lock()
-        let id = nextID
-        nextID &+= 1
-        let trackedTask = Task { [weak self] in
-            defer { self?.remove(id) }
-            await operation()
-        }
-        pending[id] = trackedTask
-        lock.unlock()
-        return trackedTask
-    }
-
-    func waitForPending(deadline: Duration) async -> Bool {
-        guard hasPending else {
-            return true
-        }
-
-        return await SpeechAnalyzerDeadline.run(deadline: deadline) { [weak self] in
-            while let self, !Task.isCancelled {
-                let tasks = self.snapshotPendingTasks()
-                if tasks.isEmpty {
-                    return
-                }
-                for task in tasks {
-                    guard !Task.isCancelled else {
-                        return
-                    }
-                    await task.value
-                }
-            }
-        }
-    }
-
-    private func snapshotPendingTasks() -> [Task<Void, Never>] {
-        lock.lock(); defer { lock.unlock() }
-        return Array(pending.values)
-    }
-
-    private func remove(_ id: UInt64) {
-        lock.lock(); defer { lock.unlock() }
-        pending.removeValue(forKey: id)
-    }
-}
-
 @available(iOS 26.0, *)
 enum SpeechAnalyzerDeadline {
     /// Runs `operation` and returns true if it finished within `deadline`, false if the timer won.
@@ -316,7 +253,7 @@ enum SpeechAnalyzerDeadline {
 
 @available(iOS 26.0, *)
 @MainActor
-final class SpeechAnalyzerRecognitionSession {
+final class SpeechAnalyzerRecognitionSession: ModernRecognitionSession {
     typealias ResultHandler = @MainActor ([String], Bool) -> Void
     typealias VoidHandler = @MainActor () -> Void
     typealias ErrorHandler = @MainActor (Error) -> Void
@@ -347,6 +284,7 @@ final class SpeechAnalyzerRecognitionSession {
     private var resultTask: Task<Void, Never>?
     private let inFlightAudioBuffers = InFlightAudioBufferCounter()
     private var hasInstalledTap = false
+    private var isStopRequested = false
     private var isTearingDown = false
     private var sharedTeardownTask: Task<Void, Never>?
     private var isAudioSessionActive = false
@@ -388,6 +326,7 @@ final class SpeechAnalyzerRecognitionSession {
                 SpeechAnalyzerRecognitionSupport.normalizedIdentifier(for: locale)
             )
         }
+        try await abortStartupIfStopped()
 
         let transcriber = SpeechAnalyzerTranscriber(
             kind: transcriberKind,
@@ -397,11 +336,13 @@ final class SpeechAnalyzerRecognitionSession {
 
         self.transcriber = transcriber
         try await modelManager.ensureModel(for: transcriber.module, kind: transcriberKind, locale: locale)
+        try await abortStartupIfStopped()
 
         let modules: [any SpeechModule] = [transcriber.module]
         guard let bestFormat = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: modules) else {
             throw SpeechAnalyzerRecognitionError.setupFailed("Unable to determine a compatible analyzer format.")
         }
+        try await abortStartupIfStopped()
 
         analyzerFormat = bestFormat
 
@@ -412,12 +353,14 @@ final class SpeechAnalyzerRecognitionSession {
             let analysisContext = AnalysisContext()
             analysisContext.contextualStrings[.general] = contextualStrings
             try await analyzer.setContext(analysisContext)
+            try await abortStartupIfStopped()
         }
 
         let (inputSequence, inputContinuation) = AsyncStream<AnalyzerInput>.makeStream()
         analyzerInputContinuation = inputContinuation
 
         try await analyzer.start(inputSequence: inputSequence)
+        try await abortStartupIfStopped()
         startResultTask(for: transcriber)
         try configureAudioSession()
         try startAudioStreaming()
@@ -425,7 +368,41 @@ final class SpeechAnalyzerRecognitionSession {
     }
 
     func stop() async {
+        isStopRequested = true
         await requestTeardown(notifyStopped: true, callerIsResultTask: false)
+    }
+
+    private func abortStartupIfStopped() async throws {
+        guard isStopRequested else {
+            return
+        }
+        await cleanUpAbortedStartup()
+        throw CancellationError()
+    }
+
+    private func cleanUpAbortedStartup() async {
+        let analyzer = self.analyzer
+        let inputContinuation = analyzerInputContinuation
+        inputContinuation?.finish()
+        analyzerInputContinuation = nil
+        self.analyzer = nil
+        analyzerFormat = nil
+        transcriber = nil
+
+        if let analyzer {
+            _ = await SpeechAnalyzerDeadline.run(deadline: Self.teardownCancelDeadline) {
+                await analyzer.cancelAndFinishNow()
+            }
+        }
+
+        let manager = modelManager
+        if await manager.hasReservedLocales() {
+            _ = await SpeechAnalyzerPendingLocaleRelease.shared.trackAndWait(
+                deadline: Self.teardownReleaseLocalesDeadline
+            ) {
+                await manager.releaseLocales()
+            }
+        }
     }
 
     private func requestTeardown(notifyStopped: Bool, callerIsResultTask: Bool) async {
@@ -640,11 +617,10 @@ final class SpeechAnalyzerRecognitionSession {
         transcriber = nil
 
         let manager = modelManager
-        let releaseTask = SpeechAnalyzerPendingLocaleRelease.shared.track {
+        let released = await SpeechAnalyzerPendingLocaleRelease.shared.trackAndWait(
+            deadline: Self.teardownReleaseLocalesDeadline
+        ) {
             await manager.releaseLocales()
-        }
-        let released = await SpeechAnalyzerDeadline.run(deadline: Self.teardownReleaseLocalesDeadline) {
-            await releaseTask.value
         }
         if released {
             SpeechAnalyzerTeardownLog.stage("releaseLocales", since: teardownStart)
@@ -703,6 +679,10 @@ private actor SpeechAnalyzerModelManager {
         }
 
         try await reserveLocaleIfNeeded(locale)
+    }
+
+    func hasReservedLocales() -> Bool {
+        !reservedLocales.isEmpty
     }
 
     func releaseLocales() async {
@@ -838,7 +818,7 @@ enum SpeechAnalyzerRecognitionError: LocalizedError {
 }
 
 @MainActor
-final class SpeechAnalyzerRecognitionSession: NSObject {
+final class SpeechAnalyzerRecognitionSession: NSObject, ModernRecognitionSession {
     typealias ResultHandler = @MainActor ([String], Bool) -> Void
     typealias VoidHandler = @MainActor () -> Void
     typealias ErrorHandler = @MainActor (Error) -> Void

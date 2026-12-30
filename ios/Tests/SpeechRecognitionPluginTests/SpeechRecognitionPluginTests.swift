@@ -1,3 +1,4 @@
+import Capacitor
 import XCTest
 @testable import SpeechRecognitionPlugin
 
@@ -450,5 +451,421 @@ final class SpeechRecognitionPluginTests: XCTestCase {
         let finalWait = await finalWaitTask.value
         XCTAssertTrue(finalWait)
         XCTAssertFalse(pendingRelease.hasPending)
+    }
+}
+
+final class SpeechRecognitionRegressionTests: XCTestCase {
+    @MainActor
+    func testModernStart_stopDuringPendingReleaseWaitThenRestartPreservesNewCallAndSettlesOldCallOnce() async throws {
+        guard #available(iOS 26.0, *) else {
+            throw XCTSkip("SpeechAnalyzer needs iOS 26")
+        }
+        let plugin = SpeechRecognitionPlugin()
+        let errorEvents = RecordedEventListener()
+        plugin.addEventListener("error", listener: errorEvents.call)
+
+        let pendingRelease = SpeechAnalyzerPendingLocaleRelease()
+        let releaseGate = AsyncTestGate()
+        let tracked = pendingRelease.track { await releaseGate.awaitRelease() }
+        let enteredA = AsyncTestGate()
+
+        let sessionA = StubModernRecognitionSession {
+            enteredA.release()
+            let released = await pendingRelease.waitForPending(deadline: .milliseconds(80))
+            if !released {
+                throw SpeechAnalyzerRecognitionError.setupFailed(
+                    "Previous speech recognition locale cleanup is still in progress."
+                )
+            }
+        }
+        let sessionB = StubModernRecognitionSession()
+        let callA = RecordedPluginCall(id: "start-a", methodName: "start")
+        let stopCallA = RecordedPluginCall(id: "stop-a", methodName: "stop")
+        let callB = RecordedPluginCall(id: "start-b", methodName: "start")
+
+        let startTaskA = plugin.startModernSessionForTesting(sessionA, call: callA.call, partialResults: false)
+        await enteredA.awaitRelease()
+
+        plugin.stop(stopCallA.call)
+        await stopCallA.awaitSettlement()
+        XCTAssertEqual(callA.rejectCount, 1)
+        XCTAssertEqual(callA.resolveCount, 0)
+
+        let startTaskB = plugin.startModernSessionForTesting(sessionB, call: callB.call, partialResults: false)
+        await startTaskB?.value
+        await startTaskA?.value
+
+        XCTAssertEqual(callA.rejectCount, 1)
+        XCTAssertEqual(callA.resolveCount, 0)
+        XCTAssertEqual(errorEvents.count, 0)
+        XCTAssertEqual(callB.resolveCount, 0)
+        XCTAssertEqual(callB.rejectCount, 0)
+
+        sessionB.onResult?(["hello from B"], true)
+        XCTAssertEqual(callB.resolveCount, 1)
+        XCTAssertEqual(callB.lastResolvedMatches, ["hello from B"])
+
+        releaseGate.release()
+        await tracked.value
+    }
+
+    @MainActor
+    func testModernStart_staleSuccessAfterStopStopsSupersededSessionAndPreservesNewCall() async {
+        let plugin = SpeechRecognitionPlugin()
+        let enteredA = AsyncTestGate()
+        let releaseStartA = AsyncTestGate()
+
+        let sessionA = StubModernRecognitionSession {
+            enteredA.release()
+            await releaseStartA.awaitRelease()
+        }
+        let sessionB = StubModernRecognitionSession()
+        let callA = RecordedPluginCall(id: "start-a", methodName: "start")
+        let stopCallA = RecordedPluginCall(id: "stop-a", methodName: "stop")
+        let callB = RecordedPluginCall(id: "start-b", methodName: "start")
+
+        let startTaskA = plugin.startModernSessionForTesting(sessionA, call: callA.call, partialResults: true)
+        await enteredA.awaitRelease()
+
+        plugin.stop(stopCallA.call)
+        await stopCallA.awaitSettlement()
+        XCTAssertEqual(callA.rejectCount, 1)
+        XCTAssertEqual(callA.resolveCount, 0)
+        XCTAssertEqual(sessionA.stopCallCount, 1)
+
+        let startTaskB = plugin.startModernSessionForTesting(sessionB, call: callB.call, partialResults: false)
+        await startTaskB?.value
+
+        releaseStartA.release()
+        await startTaskA?.value
+
+        XCTAssertEqual(callA.resolveCount, 0)
+        XCTAssertEqual(callA.rejectCount, 1)
+        XCTAssertEqual(sessionA.stopCallCount, 2)
+
+        sessionB.onResult?(["still active"], true)
+        XCTAssertEqual(callB.resolveCount, 1)
+        XCTAssertEqual(callB.lastResolvedMatches, ["still active"])
+    }
+
+    @MainActor
+    func testModernStart_activeFailureRejectsCallOnceAndEmitsError() async {
+        let plugin = SpeechRecognitionPlugin()
+        let errorEvents = RecordedEventListener()
+        plugin.addEventListener("error", listener: errorEvents.call)
+
+        let sessionA = StubModernRecognitionSession {
+            throw NSError(
+                domain: "SpeechRecognitionTest",
+                code: 42,
+                userInfo: [NSLocalizedDescriptionKey: "boom"]
+            )
+        }
+        let sessionB = StubModernRecognitionSession()
+        let callA = RecordedPluginCall(id: "start-a", methodName: "start")
+        let callB = RecordedPluginCall(id: "start-b", methodName: "start")
+
+        let startTaskA = plugin.startModernSessionForTesting(sessionA, call: callA.call, partialResults: false)
+        await startTaskA?.value
+
+        XCTAssertEqual(callA.rejectCount, 1)
+        XCTAssertEqual(callA.resolveCount, 0)
+        XCTAssertEqual(errorEvents.count, 1)
+        XCTAssertEqual(errorEvents.lastCode, "MODERN_START_FAILED")
+
+        let startTaskB = plugin.startModernSessionForTesting(sessionB, call: callB.call, partialResults: false)
+        await startTaskB?.value
+        sessionB.onResult?(["recovered"], true)
+        XCTAssertEqual(callB.resolveCount, 1)
+        XCTAssertEqual(callB.lastResolvedMatches, ["recovered"])
+    }
+
+    func testSpeechAnalyzerPendingLocaleRelease_expiredWaitersDrainWhileReleaseRemainsPending() async throws {
+        guard #available(iOS 26.0, *) else {
+            throw XCTSkip("SpeechAnalyzer needs iOS 26")
+        }
+        let pendingRelease = SpeechAnalyzerPendingLocaleRelease()
+        let releaseGate = AsyncTestGate()
+        let tracked = pendingRelease.track { await releaseGate.awaitRelease() }
+        let probeCounter = DeinitCounter()
+
+        let timedOutResults = await runBoundedWaits(
+            count: 100,
+            deadline: .milliseconds(10),
+            pendingRelease: pendingRelease,
+            probeCounter: probeCounter
+        )
+        XCTAssertEqual(timedOutResults.count, 100)
+        XCTAssertTrue(timedOutResults.allSatisfy { !$0 })
+
+        let cancelledResults = await runCancelledWaits(
+            count: 20,
+            pendingRelease: pendingRelease,
+            probeCounter: probeCounter
+        )
+        XCTAssertEqual(cancelledResults.count, 20)
+        XCTAssertTrue(cancelledResults.allSatisfy { !$0 })
+
+        XCTAssertTrue(pendingRelease.hasPending)
+        XCTAssertEqual(pendingRelease.activeWaiterCount, 0)
+        XCTAssertEqual(probeCounter.liveCount, 0)
+
+        releaseGate.release()
+        await tracked.value
+
+        XCTAssertFalse(pendingRelease.hasPending)
+        XCTAssertEqual(pendingRelease.activeWaiterCount, 0)
+        let afterRelease = await pendingRelease.waitForPending(deadline: .seconds(1))
+        XCTAssertTrue(afterRelease)
+    }
+
+    func testSpeechAnalyzerPendingLocaleRelease_trackAndWaitDrainsWaiterOnTimeout() async throws {
+        guard #available(iOS 26.0, *) else {
+            throw XCTSkip("SpeechAnalyzer needs iOS 26")
+        }
+        let pendingRelease = SpeechAnalyzerPendingLocaleRelease()
+        let releaseGate = AsyncTestGate()
+        let probeCounter = DeinitCounter()
+
+        let completed = await WaiterTaskLocal.$probe.withValue(TaskLifetimeProbe(counter: probeCounter)) {
+            await pendingRelease.trackAndWait(deadline: .milliseconds(15)) {
+                await releaseGate.awaitRelease()
+            }
+        }
+
+        XCTAssertFalse(completed)
+        XCTAssertTrue(pendingRelease.hasPending)
+        XCTAssertEqual(pendingRelease.activeWaiterCount, 0)
+        XCTAssertEqual(probeCounter.liveCount, 0)
+
+        releaseGate.release()
+        let afterRelease = await pendingRelease.waitForPending(deadline: .seconds(1))
+        XCTAssertTrue(afterRelease)
+        XCTAssertFalse(pendingRelease.hasPending)
+    }
+}
+
+@available(iOS 26.0, *)
+private func runBoundedWaits(
+    count: Int,
+    deadline: Duration,
+    pendingRelease: SpeechAnalyzerPendingLocaleRelease,
+    probeCounter: DeinitCounter
+) async -> [Bool] {
+    await withTaskGroup(of: Bool.self) { group in
+        for _ in 0..<count {
+            group.addTask {
+                await WaiterTaskLocal.$probe.withValue(TaskLifetimeProbe(counter: probeCounter)) {
+                    await pendingRelease.waitForPending(deadline: deadline)
+                }
+            }
+        }
+        var results: [Bool] = []
+        results.reserveCapacity(count)
+        for await value in group {
+            results.append(value)
+        }
+        return results
+    }
+}
+
+@available(iOS 26.0, *)
+private func runCancelledWaits(
+    count: Int,
+    pendingRelease: SpeechAnalyzerPendingLocaleRelease,
+    probeCounter: DeinitCounter
+) async -> [Bool] {
+    let tasks = (0..<count).map { _ in
+        Task {
+            await WaiterTaskLocal.$probe.withValue(TaskLifetimeProbe(counter: probeCounter)) {
+                await pendingRelease.waitForPending(deadline: .seconds(30))
+            }
+        }
+    }
+    let deadline = ContinuousClock.now + .seconds(2)
+    while pendingRelease.activeWaiterCount < count && ContinuousClock.now < deadline {
+        await Task.yield()
+    }
+    for task in tasks {
+        task.cancel()
+    }
+    var results: [Bool] = []
+    results.reserveCapacity(count)
+    for task in tasks {
+        results.append(await task.value)
+    }
+    return results
+}
+
+private final class DeinitCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var live = 0
+
+    var liveCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return live
+    }
+
+    func increment() {
+        lock.lock()
+        live += 1
+        lock.unlock()
+    }
+
+    func decrement() {
+        lock.lock()
+        live -= 1
+        lock.unlock()
+    }
+}
+
+private final class TaskLifetimeProbe: Sendable {
+    private let counter: DeinitCounter
+
+    init(counter: DeinitCounter) {
+        self.counter = counter
+        counter.increment()
+    }
+
+    deinit {
+        counter.decrement()
+    }
+}
+
+private enum WaiterTaskLocal {
+    @TaskLocal static var probe: TaskLifetimeProbe?
+}
+
+private final class RecordedPluginCall: @unchecked Sendable {
+    private let lock = NSLock()
+    private var resolved = 0
+    private var rejected = 0
+    private var resolvedMatches: [String]?
+    private let settledGate = AsyncTestGate()
+    let call: CAPPluginCall
+
+    var resolveCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return resolved
+    }
+
+    var rejectCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return rejected
+    }
+
+    var lastResolvedMatches: [String]? {
+        lock.lock()
+        defer { lock.unlock() }
+        return resolvedMatches
+    }
+
+    init(id: String, methodName: String) {
+        let holder = WeakRecordedCallBox()
+        self.call = CAPPluginCall(
+            callbackId: id,
+            methodName: methodName,
+            options: [:],
+            success: { result, _ in
+                holder.target?.recordResolve(result?.data?["matches"] as? [String])
+            },
+            error: { _ in
+                holder.target?.recordReject()
+            }
+        )
+        holder.target = self
+    }
+
+    func awaitSettlement() async {
+        await settledGate.awaitRelease()
+    }
+
+    private func recordResolve(_ matches: [String]?) {
+        lock.lock()
+        resolved += 1
+        resolvedMatches = matches
+        lock.unlock()
+        settledGate.release()
+    }
+
+    private func recordReject() {
+        lock.lock()
+        rejected += 1
+        lock.unlock()
+        settledGate.release()
+    }
+}
+
+private final class WeakRecordedCallBox: @unchecked Sendable {
+    weak var target: RecordedPluginCall?
+}
+
+private final class RecordedEventListener: @unchecked Sendable {
+    private let lock = NSLock()
+    private var codes: [String] = []
+    let call: CAPPluginCall
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return codes.count
+    }
+
+    var lastCode: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return codes.last
+    }
+
+    init() {
+        let holder = WeakEventListenerBox()
+        self.call = CAPPluginCall(
+            callbackId: "error-listener",
+            methodName: "addListener",
+            options: ["eventName": "error"],
+            success: { result, _ in
+                let code = result?.data?["code"] as? String ?? ""
+                holder.target?.record(code)
+            },
+            error: { _ in }
+        )
+        holder.target = self
+    }
+
+    private func record(_ code: String) {
+        lock.lock()
+        codes.append(code)
+        lock.unlock()
+    }
+}
+
+private final class WeakEventListenerBox: @unchecked Sendable {
+    weak var target: RecordedEventListener?
+}
+
+@MainActor
+private final class StubModernRecognitionSession: ModernRecognitionSession {
+    var onListeningStarted: (@MainActor () -> Void)?
+    var onListeningStopped: (@MainActor () -> Void)?
+    var onResult: (@MainActor ([String], Bool) -> Void)?
+    var onError: (@MainActor (Error) -> Void)?
+    var onAudioLevel: (@MainActor (Float) -> Void)?
+
+    private let onStart: () async throws -> Void
+    private(set) var stopCallCount = 0
+
+    init(onStart: @escaping () async throws -> Void = {}) {
+        self.onStart = onStart
+    }
+
+    func start() async throws {
+        try await onStart()
+    }
+
+    func stop() async {
+        stopCallCount += 1
     }
 }

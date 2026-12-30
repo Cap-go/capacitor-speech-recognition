@@ -214,8 +214,7 @@ final class SpeechAnalyzerStartupStopSignal: @unchecked Sendable {
 final class SpeechAnalyzerStartupLifecycle {
     let stopSignal = SpeechAnalyzerStartupStopSignal()
     private let pendingLocaleRelease: SpeechAnalyzerPendingLocaleRelease
-    private var isStarting = false
-    private var mayHoldLocale = false
+    private var needsStartupCleanup = false
     private(set) var isStopRequested = false
     private var pendingReleaseToken: SpeechAnalyzerPendingLocaleRelease.PendingToken?
 
@@ -230,28 +229,31 @@ final class SpeechAnalyzerStartupLifecycle {
         using ownership: SpeechAnalyzerLocaleOwnership
     ) async throws -> SpeechAnalyzerLocaleOwnership.Lease? {
         try checkNotStopped()
-        mayHoldLocale = true
-        let lease = try await ownership.acquire(locale: locale)
-        mayHoldLocale = lease != nil
-        return lease
+        // Even a host-owned reservation (no lease) can lead to a suspended setContext or
+        // start with an installed analyzer. Keep the cleanup deadline through startup.
+        needsStartupCleanup = true
+        return try await ownership.acquire(locale: locale)
     }
 
     func markStopRequested() {
         guard !isStopRequested else { return }
         isStopRequested = true
         stopSignal.markStopped()
-        if isStarting && mayHoldLocale {
+        if needsStartupCleanup {
             pendingReleaseToken = pendingLocaleRelease.beginPending()
         }
     }
 
     /// Stop must not depend on a native startup await ever returning. Only retire our
     /// provisional token here. Actual releases remain tracked until they finish.
-    func waitForStartupCleanup(deadline: Duration) async -> Bool {
-        guard let token = pendingReleaseToken else { return true }
+    func stopStartup(deadline: Duration, onTimeout: () async -> Void) async {
+        markStopRequested()
+        guard let token = pendingReleaseToken else { return }
         let completed = await pendingLocaleRelease.wait(for: token, deadline: deadline)
         finishPendingReleaseToken()
-        return completed
+        if !completed {
+            await onTimeout()
+        }
     }
 
     func checkNotStopped() throws {
@@ -272,9 +274,8 @@ final class SpeechAnalyzerStartupLifecycle {
         _ body: () async throws -> Void,
         cleanup: () async -> Void
     ) async throws {
-        isStarting = true
         defer {
-            isStarting = false
+            needsStartupCleanup = false
             finishPendingReleaseToken()
         }
 

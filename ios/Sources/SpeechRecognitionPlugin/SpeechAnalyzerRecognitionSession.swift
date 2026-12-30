@@ -377,8 +377,7 @@ final class SpeechAnalyzerRecognitionSession: ModernRecognitionSession {
     }
 
     func stop() async {
-        startupLifecycle.markStopRequested()
-        if !(await startupLifecycle.waitForStartupCleanup(deadline: Self.teardownReleaseLocalesDeadline)) {
+        await startupLifecycle.stopStartup(deadline: Self.teardownReleaseLocalesDeadline) {
             // The startup task may never resume. Reclaim any resources it already installed.
             await cleanUpAbortedStartup()
         }

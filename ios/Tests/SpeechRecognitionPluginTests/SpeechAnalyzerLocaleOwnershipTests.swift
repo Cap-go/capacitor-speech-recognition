@@ -45,6 +45,103 @@ actor StubLocaleBackend: SpeechAnalyzerLocaleBackend {
     }
 }
 
+@MainActor
+private final class SuspendedAnalyzer {
+    let starting = AsyncTestGate()
+    let resume = AsyncTestGate()
+    private(set) var cancellations = 0
+
+    func start() async {
+        starting.release()
+        await resume.awaitRelease() // Native start may ignore cancellation.
+    }
+
+    func cancelAndFinishNow() {
+        cancellations += 1
+    }
+}
+
+@available(iOS 26.0, *)
+final class SpeechAnalyzerHostLocaleStartupTests: XCTestCase {
+    @MainActor
+    func testStopDuringHungAnalyzerStartWithHostLocaleCleansUpBeforeReplacement() async throws {
+        let locale = Locale(identifier: "en-US")
+        let backend = StubLocaleBackend(initialReserved: [locale])
+        let ownership = SpeechAnalyzerLocaleOwnership(backend: backend)
+        let pending = SpeechAnalyzerPendingLocaleRelease()
+        let lifecycle = SpeechAnalyzerStartupLifecycle(pendingLocaleRelease: pending)
+        let analyzer = SuspendedAnalyzer()
+        var installedAnalyzer: SuspendedAnalyzer?
+
+        func cleanup() {
+            installedAnalyzer?.cancelAndFinishNow()
+            installedAnalyzer = nil
+        }
+
+        let startup = Task { @MainActor in
+            try await lifecycle.runStartup {
+                let lease = try await lifecycle.acquireLocale(locale, using: ownership)
+                XCTAssertNil(lease)
+                installedAnalyzer = analyzer
+                await analyzer.start()
+                try lifecycle.checkNotStopped()
+            } cleanup: { cleanup() }
+        }
+        await analyzer.starting.awaitRelease()
+        let start = ContinuousClock.now
+        await lifecycle.stopStartup(deadline: .milliseconds(20)) { cleanup() }
+        XCTAssertLessThan(ContinuousClock.now - start, .seconds(1))
+        XCTAssertNil(installedAnalyzer)
+        XCTAssertEqual(analyzer.cancellations, 1)
+        let ready = await pending.waitForPending(deadline: .zero)
+        XCTAssertTrue(ready)
+        let replacement = try await ownership.acquire(locale: locale)
+        XCTAssertNil(replacement)
+        analyzer.resume.release()
+        do {
+            try await startup.value
+            XCTFail("Stopped analyzer must not resume listening")
+        } catch is CancellationError {}
+        XCTAssertEqual(analyzer.cancellations, 1)
+        let releases = await backend.releaseCount
+        XCTAssertEqual(releases, 0)
+    }
+
+    @MainActor
+    func testHostLocaleStartupReturningBeforeDeadlineCancelsOnlyOnce() async throws {
+        let locale = Locale(identifier: "en-US")
+        let backend = StubLocaleBackend(initialReserved: [locale])
+        let ownership = SpeechAnalyzerLocaleOwnership(backend: backend)
+        let pending = SpeechAnalyzerPendingLocaleRelease()
+        let lifecycle = SpeechAnalyzerStartupLifecycle(pendingLocaleRelease: pending)
+        let analyzer = SuspendedAnalyzer()
+        let startup = Task { @MainActor in
+            try await lifecycle.runStartup {
+                _ = try await lifecycle.acquireLocale(locale, using: ownership)
+                await analyzer.start()
+                try lifecycle.checkNotStopped()
+            } cleanup: {
+                analyzer.cancelAndFinishNow()
+            }
+        }
+        await analyzer.starting.awaitRelease()
+        lifecycle.markStopRequested()
+        XCTAssertTrue(pending.hasPending)
+        analyzer.resume.release()
+        await lifecycle.stopStartup(deadline: .seconds(1)) {
+            XCTFail("Startup already handled cancellation")
+        }
+        do {
+            try await startup.value
+            XCTFail("Stopped analyzer must not resume listening")
+        } catch is CancellationError {}
+        XCTAssertFalse(pending.hasPending)
+        XCTAssertEqual(analyzer.cancellations, 1)
+        let releases = await backend.releaseCount
+        XCTAssertEqual(releases, 0)
+    }
+}
+
 @available(iOS 26.0, *)
 final class SpeechAnalyzerStartupEdgeCaseTests: XCTestCase {
     @MainActor
@@ -107,8 +204,9 @@ final class SpeechAnalyzerStartupEdgeCaseTests: XCTestCase {
         await reserving.awaitRelease()
         lifecycle.markStopRequested()
         XCTAssertTrue(pending.hasPending)
-        let completed = await lifecycle.waitForStartupCleanup(deadline: .milliseconds(20))
-        XCTAssertFalse(completed)
+        var timedOut = false
+        await lifecycle.stopStartup(deadline: .milliseconds(20)) { timedOut = true }
+        XCTAssertTrue(timedOut)
         lifecycle.markStopRequested() // Repeated stops cannot re-arm an abandoned startup.
         let ready = await pending.waitForPending(deadline: .zero)
         XCTAssertTrue(ready)
@@ -198,8 +296,9 @@ final class SpeechAnalyzerStartupEdgeCaseTests: XCTestCase {
         await reserved.awaitRelease()
         lifecycle.markStopRequested()
         let realRelease = pending.beginPending()
-        let completed = await lifecycle.waitForStartupCleanup(deadline: .milliseconds(20))
-        XCTAssertFalse(completed)
+        var timedOut = false
+        await lifecycle.stopStartup(deadline: .milliseconds(20)) { timedOut = true }
+        XCTAssertTrue(timedOut)
         XCTAssertTrue(pending.hasPending)
         pending.finishPending(realRelease)
         XCTAssertFalse(pending.hasPending)

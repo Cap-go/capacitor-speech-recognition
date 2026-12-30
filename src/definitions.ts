@@ -252,6 +252,7 @@ export interface SpeechRecognitionAudioLevelEvent {
 
 /**
  * Emitted after native resources have been torn down and the plugin is ready for another session.
+ * On iOS, if a teardown step times out, a new start can be attempted while native cleanup finishes, though a subsequent on-device (`SpeechAnalyzer`) start may still reject while locale cleanup (`releaseLocales()`) remains pending.
  */
 export interface SpeechRecognitionReadyEvent {
   sessionId: number;
@@ -360,6 +361,8 @@ export interface SpeechRecognitionPlugin {
   start(options?: SpeechRecognitionStartOptions): Promise<SpeechRecognitionMatches>;
   /**
    * Stops listening and tears down native resources.
+   *
+   * On iOS, if a teardown step times out, the promise can resolve while native cleanup is still finishing.
    */
   stop(): Promise<void>;
   /**

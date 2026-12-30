@@ -28,6 +28,12 @@ actor SpeechAnalyzerLocaleOwnership {
     private var activeLeases: [String: Set<UInt64>] = [:]
     private var pluginOwnedLocales = Set<String>()
     private var inFlightReserves: [String: Int] = [:]
+    private var releasing = Set<String>()
+    private var releaseGeneration: [String: UInt64] = [:]
+
+    struct CleanupInProgress: LocalizedError {
+        var errorDescription: String? { "Previous speech recognition locale cleanup is still in progress." }
+    }
 
     init(backend: any SpeechAnalyzerLocaleBackend) {
         self.backend = backend
@@ -43,7 +49,12 @@ actor SpeechAnalyzerLocaleOwnership {
             return makeLease(for: target)
         }
 
+        // An abandoned reserve can resume and start releasing after the successor's
+        // global wait. Never reuse a snapshot taken across that native release.
+        guard !releasing.contains(target) else { throw CleanupInProgress() }
+        let generation = releaseGeneration[target]
         let existingReservations = await backend.reservedLocales()
+        guard generation == releaseGeneration[target] else { throw CleanupInProgress() }
         if pluginOwnedLocales.contains(target) {
             return makeLease(for: target)
         }
@@ -64,8 +75,23 @@ actor SpeechAnalyzerLocaleOwnership {
         defer { decrementInFlightReserve(for: target) }
 
         try await backend.reserve(locale: locale)
+        if generation != releaseGeneration[target] {
+            // A concurrent lease may have been fully released while reserve was suspended.
+            // Only adopt our late result if the reservation still exists.
+            try await verifyLateReservation(for: target)
+        }
         pluginOwnedLocales.insert(target)
         return makeLease(for: target)
+    }
+
+    private func verifyLateReservation(for target: String) async throws {
+        guard !releasing.contains(target) else { throw CleanupInProgress() }
+        let generation = releaseGeneration[target]
+        let reservations = await backend.reservedLocales()
+        guard generation == releaseGeneration[target],
+              reservations.contains(where: { backend.normalizedIdentifier(for: $0) == target }) else {
+            throw CleanupInProgress()
+        }
     }
 
     func release(_ lease: Lease) async {
@@ -84,12 +110,16 @@ actor SpeechAnalyzerLocaleOwnership {
             return
         }
 
+        let generation = releaseGeneration[target]
         let allReservedLocales = await backend.reservedLocales()
-        guard activeLeases[target]?.isEmpty ?? true else {
+        guard generation == releaseGeneration[target],
+              activeLeases[target] == nil, pluginOwnedLocales.remove(target) != nil else {
             return
         }
 
-        pluginOwnedLocales.remove(target)
+        releasing.insert(target)
+        releaseGeneration[target, default: 0] &+= 1
+        defer { releasing.remove(target) }
         for locale in allReservedLocales where backend.normalizedIdentifier(for: locale) == target {
             await backend.release(reservedLocale: locale)
         }
@@ -184,7 +214,8 @@ final class SpeechAnalyzerStartupStopSignal: @unchecked Sendable {
 final class SpeechAnalyzerStartupLifecycle {
     let stopSignal = SpeechAnalyzerStartupStopSignal()
     private let pendingLocaleRelease: SpeechAnalyzerPendingLocaleRelease
-    private(set) var isStarting = false
+    private var isStarting = false
+    private var mayHoldLocale = false
     private(set) var isStopRequested = false
     private var pendingReleaseToken: SpeechAnalyzerPendingLocaleRelease.PendingToken?
 
@@ -192,9 +223,35 @@ final class SpeechAnalyzerStartupLifecycle {
         self.pendingLocaleRelease = pendingLocaleRelease
     }
 
+    /// Enter the reservation phase on the same actor as stop, after installation and the
+    /// previous release wait. A stop before this point prevents acquisition altogether.
+    func acquireLocale(
+        _ locale: Locale,
+        using ownership: SpeechAnalyzerLocaleOwnership
+    ) async throws -> SpeechAnalyzerLocaleOwnership.Lease? {
+        try checkNotStopped()
+        mayHoldLocale = true
+        let lease = try await ownership.acquire(locale: locale)
+        mayHoldLocale = lease != nil
+        return lease
+    }
+
     func markStopRequested() {
+        guard !isStopRequested else { return }
         isStopRequested = true
         stopSignal.markStopped()
+        if isStarting && mayHoldLocale {
+            pendingReleaseToken = pendingLocaleRelease.beginPending()
+        }
+    }
+
+    /// Stop must not depend on a native startup await ever returning. Only retire our
+    /// provisional token here. Actual releases remain tracked until they finish.
+    func waitForStartupCleanup(deadline: Duration) async -> Bool {
+        guard let token = pendingReleaseToken else { return true }
+        let completed = await pendingLocaleRelease.wait(for: token, deadline: deadline)
+        finishPendingReleaseToken()
+        return completed
     }
 
     func checkNotStopped() throws {
@@ -203,14 +260,7 @@ final class SpeechAnalyzerStartupLifecycle {
         }
     }
 
-    func fencePendingStartupIfNeeded() {
-        guard isStarting, pendingReleaseToken == nil else {
-            return
-        }
-        pendingReleaseToken = pendingLocaleRelease.beginPending()
-    }
-
-    func finishPendingReleaseToken() {
+    private func finishPendingReleaseToken() {
         guard let token = pendingReleaseToken else {
             return
         }
@@ -233,7 +283,6 @@ final class SpeechAnalyzerStartupLifecycle {
             try await body()
         } catch {
             await cleanup()
-            finishPendingReleaseToken()
             throw error
         }
     }

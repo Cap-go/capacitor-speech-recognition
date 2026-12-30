@@ -19,7 +19,7 @@ private final class AsyncTestFlag: @unchecked Sendable {
     }
 }
 
-private final class AsyncTestGate: @unchecked Sendable {
+final class AsyncTestGate: @unchecked Sendable {
     private let lock = NSLock()
     private var released = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
@@ -914,7 +914,7 @@ final class SpeechAnalyzerStartupAndLocaleTests: XCTestCase {
 
         let session = StubModernRecognitionSession {
             try await lifecycle.runStartup {
-                heldLease = try await ownership.acquire(locale: locale)
+                heldLease = try await lifecycle.acquireLocale(locale, using: ownership)
                 reservedGate.release()
                 await resumeGate.awaitRelease()
                 throw SpeechAnalyzerRecognitionError.setupFailed("format failed")
@@ -934,7 +934,6 @@ final class SpeechAnalyzerStartupAndLocaleTests: XCTestCase {
         }
         await reservedGate.awaitRelease()
         lifecycle.markStopRequested()
-        lifecycle.fencePendingStartupIfNeeded()
         XCTAssertTrue(pending.hasPending)
 
         let waitB = Task { await pending.waitForPending(deadline: .seconds(2)) }
@@ -957,7 +956,7 @@ final class SpeechAnalyzerStartupAndLocaleTests: XCTestCase {
         var heldLease: SpeechAnalyzerLocaleOwnership.Lease?
         do {
             try await lifecycle.runStartup {
-                heldLease = try await ownership.acquire(locale: locale)
+                heldLease = try await lifecycle.acquireLocale(locale, using: ownership)
                 throw SpeechAnalyzerRecognitionError.setupFailed("context failed")
             } cleanup: {
                 if let lease = heldLease {

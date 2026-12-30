@@ -340,7 +340,7 @@ final class SpeechAnalyzerRecognitionSession: ModernRecognitionSession {
                 for: transcriber.module,
                 kind: transcriberKind,
                 locale: locale,
-                stopSignal: startupLifecycle.stopSignal
+                lifecycle: startupLifecycle
             )
             try startupLifecycle.checkNotStopped()
 
@@ -378,6 +378,10 @@ final class SpeechAnalyzerRecognitionSession: ModernRecognitionSession {
 
     func stop() async {
         startupLifecycle.markStopRequested()
+        if !(await startupLifecycle.waitForStartupCleanup(deadline: Self.teardownReleaseLocalesDeadline)) {
+            // The startup task may never resume. Reclaim any resources it already installed.
+            await cleanUpAbortedStartup()
+        }
         await requestTeardown(notifyStopped: true, callerIsResultTask: false)
     }
 
@@ -429,7 +433,6 @@ final class SpeechAnalyzerRecognitionSession: ModernRecognitionSession {
         }
 
         guard audioEngine.isRunning || resultTask != nil || hasInstalledTap || isTearingDown else {
-            startupLifecycle.fencePendingStartupIfNeeded()
             return
         }
 
@@ -716,8 +719,9 @@ private actor SpeechAnalyzerModelManager {
         for module: any SpeechModule,
         kind: SpeechAnalyzerTranscriberKind,
         locale: Locale,
-        stopSignal: SpeechAnalyzerStartupStopSignal
+        lifecycle: SpeechAnalyzerStartupLifecycle
     ) async throws {
+        let stopSignal = lifecycle.stopSignal
         try stopSignal.throwIfStopped()
         guard await SpeechAnalyzerRecognitionSupport.supports(locale: locale, kind: kind) else {
             throw SpeechAnalyzerRecognitionError.unsupportedLocale(
@@ -739,7 +743,7 @@ private actor SpeechAnalyzerModelManager {
             try await installer.downloadAndInstall()
         }
 
-        try await reserveLocaleIfNeeded(locale, stopSignal: stopSignal)
+        try await reserveLocaleIfNeeded(locale, lifecycle: lifecycle)
     }
 
     func hasReservedLocales() -> Bool {
@@ -756,8 +760,9 @@ private actor SpeechAnalyzerModelManager {
 
     private func reserveLocaleIfNeeded(
         _ locale: Locale,
-        stopSignal: SpeechAnalyzerStartupStopSignal
+        lifecycle: SpeechAnalyzerStartupLifecycle
     ) async throws {
+        let stopSignal = lifecycle.stopSignal
         try stopSignal.throwIfStopped()
         let waitStart = ContinuousClock.now
         let waitDeadline = SpeechAnalyzerPendingLocaleRelease.defaultWaitDeadline
@@ -767,13 +772,9 @@ private actor SpeechAnalyzerModelManager {
         }
         guard pendingReleased else {
             SpeechAnalyzerTeardownLog.deadlineFired("pendingReleaseLocales", deadline: waitDeadline, since: waitStart)
-            throw SpeechAnalyzerRecognitionError.setupFailed(
-                "Previous speech recognition locale cleanup is still in progress."
-            )
+            throw SpeechAnalyzerLocaleOwnership.CleanupInProgress()
         }
-        try stopSignal.throwIfStopped()
-
-        if let lease = try await localeOwnership.acquire(locale: locale) {
+        if let lease = try await lifecycle.acquireLocale(locale, using: localeOwnership) {
             heldLeases.append(lease)
         }
     }

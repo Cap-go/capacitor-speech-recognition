@@ -88,6 +88,10 @@ final class SpeechAnalyzerPendingLocaleRelease: @unchecked Sendable {
         await wait(for: nil, deadline: deadline)
     }
 
+    func wait(for token: PendingToken, deadline: Duration) async -> Bool {
+        await wait(for: token.id, deadline: deadline)
+    }
+
     private func startTracked(_ operation: @escaping @Sendable () async -> Void) -> (id: UInt64, task: Task<Void, Never>) {
         lock.lock()
         let id = nextID

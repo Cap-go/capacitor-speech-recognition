@@ -50,7 +50,7 @@ This package starts from the excellent [`capacitor-community/speech-recognition`
 - ✅ **Merged community PRs**, punctuation toggles on iOS (PR #74), segmented results & silence handling on Android (PR #104), and the `recognitionRequest` safety fix (PR #105) ship out-of-the-box.
 - 🚀 **New Capgo features**, configurable silence windows, streaming segment listeners, consistent permission helpers, and a refreshed example app.
 - 🛠️ **Active maintenance**, same conventions as all Capgo plugins (SPM, Podspec, workflows, example app) so it tracks Capacitor major versions without bit-rot.
-- 📦 **Easy migration**, the TypeScript API stays close to the community plugin while exposing the extra options (`addPunctuation`, `allowForSilence`, `segmentResults`, etc.). One difference: `matches` is optional in the `partialResults` event here, so strictly typed listeners may need a small change.
+- 📦 **Easy migration**, the TypeScript API stays close to the community plugin while exposing the extra options (`addPunctuation`, `allowForSilence`, `segmentResults`, etc.). Two differences: `matches` is optional in the `partialResults` event and `status` is optional in the `listeningState` event here, so strictly typed listeners may need a small change.
 
 ## Documentation
 

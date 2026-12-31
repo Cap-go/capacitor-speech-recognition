@@ -232,7 +232,7 @@ The plugin also emits deterministic session lifecycle events so UIs can react cl
 
 - `listeningState` now carries `state`, `sessionId`, `reason`, and optional `errorCode` in addition to the legacy `status`.
 - `error` is emitted for every native recognizer error instead of relying only on promise rejections.
-- `readyForNextSession` signals when native resources are torn down and the plugin is ready for another start.
+- `readyForNextSession` signals when native resources are torn down and the plugin is ready for another start. On iOS, if a teardown step times out, a new start can be attempted while native cleanup finishes, though a subsequent on-device (`SpeechAnalyzer`) start may still reject while locale cleanup (`releaseLocales()`) remains pending.
 
 ### iOS usage descriptions
 
@@ -373,6 +373,8 @@ stop() => Promise<void>
 ```
 
 Stops listening and tears down native resources.
+
+On iOS, if a teardown step times out, the promise can resolve while native cleanup is still finishing.
 
 --------------------
 
@@ -805,6 +807,7 @@ Emitted on iOS and Android only. Web accepts listener registration but does not 
 #### SpeechRecognitionReadyEvent
 
 Emitted after native resources have been torn down and the plugin is ready for another session.
+On iOS, if a teardown step times out, a new start can be attempted while native cleanup finishes, though a subsequent on-device (`SpeechAnalyzer`) start may still reject while locale cleanup (`releaseLocales()`) remains pending.
 
 | Prop            | Type                |
 | --------------- | ------------------- |
